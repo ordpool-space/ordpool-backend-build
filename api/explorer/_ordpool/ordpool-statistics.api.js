@@ -78,7 +78,7 @@ class OrdpoolStatisticsApi {
       SELECT ${(0, ordpool_stats_daily_1.getLiveSelectClause)(type)}
       FROM blocks b
       LEFT JOIN ordpool_stats bos ON b.hash = bos.hash
-      WHERE b.height >= ${firstInscriptionHeight}
+      WHERE b.stale = 0 AND b.height >= ${firstInscriptionHeight}
         AND b.blockTimestamp >= DATE_SUB(NOW(), INTERVAL ${sqlInterval})
       ${this.getGroupByClause(aggregation)}
       ORDER BY b.blockTimestamp DESC
@@ -158,7 +158,7 @@ class OrdpoolStatisticsApi {
         COUNT(*) AS count
       FROM blocks b
       JOIN ${satelliteTable} sat ON sat.blockhash = b.hash
-      WHERE b.height >= ${firstInscriptionHeight}
+      WHERE b.stale = 0 AND b.height >= ${firstInscriptionHeight}
         AND b.blockTimestamp >= DATE_SUB(NOW(), INTERVAL ${sqlInterval})
       GROUP BY ${groupByTime}
       ORDER BY b.blockTimestamp DESC
@@ -191,7 +191,7 @@ class OrdpoolStatisticsApi {
         COUNT(*) AS count
       FROM blocks b
       JOIN ${satelliteTable} sat ON sat.hash = b.hash
-      WHERE b.height >= ${firstInscriptionHeight}
+      WHERE b.stale = 0 AND b.height >= ${firstInscriptionHeight}
         AND b.blockTimestamp >= DATE_SUB(NOW(), INTERVAL ${sqlInterval})
       GROUP BY ${groupByTime}, ${discriminatorCol}
       ORDER BY b.blockTimestamp DESC

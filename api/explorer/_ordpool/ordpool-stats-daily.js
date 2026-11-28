@@ -205,7 +205,7 @@ function buildUpsertQuery(firstInscriptionHeight, extraWhere) {
     SELECT ${selectCols.join(',\n      ')}
     FROM blocks b
     LEFT JOIN ordpool_stats bos ON b.hash = bos.hash
-    WHERE b.height >= ${firstInscriptionHeight}${extraWhere}
+    WHERE b.stale = 0 AND b.height >= ${firstInscriptionHeight}${extraWhere}
     GROUP BY DATE(b.blockTimestamp)
     ON DUPLICATE KEY UPDATE
     ${updates};`;
@@ -298,7 +298,7 @@ function buildSatelliteUpsert(cfg, firstInscriptionHeight, extraWhere) {
     SELECT ${selectCols.join(',\n      ')}
     FROM blocks b
     JOIN ${cfg.sourceTable} sat ON ${cfg.joinKey} = b.hash
-    WHERE b.height >= ${firstInscriptionHeight}${extraWhere}
+    WHERE b.stale = 0 AND b.height >= ${firstInscriptionHeight}${extraWhere}
     GROUP BY ${groupBy.join(', ')}
     ON DUPLICATE KEY UPDATE ${updates};`;
 }

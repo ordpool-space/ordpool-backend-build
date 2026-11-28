@@ -659,6 +659,7 @@ class OrdpoolBlocksRepository {
         UNIX_TIMESTAMP(blockTimestamp) as timestamp
       FROM blocks
       WHERE height >= ?
+      AND stale = 0
       AND NOT EXISTS (
         SELECT 1 FROM ordpool_stats WHERE ordpool_stats.hash = blocks.hash
       )
@@ -693,6 +694,7 @@ class OrdpoolBlocksRepository {
         UNIX_TIMESTAMP(blockTimestamp) AS timestamp
       FROM blocks
       WHERE height >= ?
+        AND stale = 0
         AND NOT EXISTS (
           SELECT 1 FROM ordpool_stats WHERE ordpool_stats.hash = blocks.hash
         )
@@ -748,7 +750,7 @@ class OrdpoolBlocksRepository {
     async getPendingStatsCount(startHeight) {
         return this.getCachedOrFetch(`pendingStatsCount:${startHeight}`, async () => {
             const [rows] = await database_1.default.query(`SELECT
-           (SELECT COUNT(*) FROM blocks WHERE height >= ?) AS eligible,
+           (SELECT COUNT(*) FROM blocks WHERE height >= ? AND stale = 0) AS eligible,
            (SELECT COUNT(*) FROM ordpool_stats)            AS processed,
            (SELECT COUNT(*) FROM ordpool_stats_skipped)    AS skipped`, [startHeight]);
             const r = rows[0] || {};
