@@ -37,10 +37,18 @@ class PoolsParser {
      * @asyncUnsafe
      */
     async migratePoolsJson() {
+        /* HACK -- Ordpool: the block caches are dropped only when a pool definition
+           changed (`clearCache` below). Upstream runs this only when pools-v2.json
+           changed; ordpool's loadBundledPools runs it on every start, where an
+           unconditional drop would discard the disk cache's blocks on every
+           restart: the first main-loop rounds would re-index the recent blocks,
+           and the mempool, which updates only in a round without new blocks,
+           would stay out of sync (fees/recommended 503) meanwhile.
         // We also need to wipe the backend cache to make sure we don't serve blocks with
         // the wrong mining pool (usually happen with unknown blocks)
-        disk_cache_1.default.setIgnoreBlocksCache();
-        redis_cache_1.default.setIgnoreBlocksCache();
+        diskCache.setIgnoreBlocksCache();
+        redisCache.setIgnoreBlocksCache();
+        */
         await this.$insertUnknownPool();
         let reindexUnknown = false;
         let clearCache = false;
@@ -113,6 +121,11 @@ class PoolsParser {
         }
         // refresh the in-memory block cache with the reindexed data
         if (clearCache) {
+            // HACK -- Ordpool: a pool definition changed, so cached blocks may carry
+            // the wrong mining pool (usually unknown blocks): the next cache load
+            // skips them (see the note at the top of this method).
+            disk_cache_1.default.setIgnoreBlocksCache();
+            redis_cache_1.default.setIgnoreBlocksCache();
             for (const block of blocks_1.default.getBlocks()) {
                 const reindexedBlock = await blocks_1.default.$indexBlock(block.id);
                 block.extras.pool = reindexedBlock.extras.pool;
