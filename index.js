@@ -46,6 +46,7 @@ const elements_parser_1 = __importDefault(require("./api/liquid/elements-parser"
 const database_migration_1 = __importDefault(require("./api/database-migration"));
 const electrs_proxy_middleware_1 = require("./electrs-proxy-middleware");
 const ordpool_cache_policy_middleware_1 = require("./ordpool-cache-policy-middleware");
+const ordpool_cors_middleware_1 = require("./ordpool-cors-middleware");
 const recursion_proxy_middleware_1 = require("./recursion-proxy-middleware");
 const inscription_assets_proxy_middleware_1 = require("./inscription-assets-proxy-middleware");
 const sync_assets_1 = __importDefault(require("./sync-assets"));
@@ -189,13 +190,18 @@ class Server {
             }
         }
         this.app
-            .use((req, res, next) => {
-            res.setHeader('Access-Control-Allow-Origin', '*');
-            res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-            res.setHeader('Access-Control-Allow-Headers', 'Accept,Authorization,Cache-Control,Content-Type,DNT,If-Modified-Since,Keep-Alive,Origin,User-Agent,X-Requested-With');
-            res.setHeader('Access-Control-Expose-Headers', 'X-Total-Count,X-Mempool-Auth');
-            next();
-        })
+            /* HACK -- Ordpool: CORS is an allowlist, see ordpool-cors-middleware.ts.
+            .use((req: Request, res: Response, next: NextFunction) => {
+              res.setHeader('Access-Control-Allow-Origin', '*');
+              res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+              res.setHeader('Access-Control-Allow-Headers', 'Accept,Authorization,Cache-Control,Content-Type,DNT,If-Modified-Since,Keep-Alive,Origin,User-Agent,X-Requested-With');
+              res.setHeader('Access-Control-Expose-Headers', 'X-Total-Count,X-Mempool-Auth');
+              next();
+            })
+            */
+            // HACK --- Ordpool: CORS allowlist, applied at flush time so no proxied
+            // upstream header overrides it (see ordpool-cors-middleware.ts).
+            .use(ordpool_cors_middleware_1.ordpoolCors)
             // HACK --- Ordpool: edge/browser cache-policy (see ordpool-cache-policy-middleware.ts).
             .use(ordpool_cache_policy_middleware_1.ordpoolCachePolicy)
             // HACK --- Ordpool: cheap nginx replacement (see electrs-proxy-middleware.ts).
