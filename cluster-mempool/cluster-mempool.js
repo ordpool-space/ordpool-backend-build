@@ -12,7 +12,6 @@ const DEFAULT_COST_BUDGET = 75000;
 class ClusterMempool {
     clusters = new Map();
     txToCluster = new Map();
-    parentMap = new Map();
     spentBy = new Map();
     mempool;
     accelerations = {};
@@ -106,14 +105,14 @@ class ClusterMempool {
         return { cluster, clusterTx };
     }
     buildFromMempool() {
-        this.buildRelativeMaps();
-        const components = this.findMempoolComponents();
+        const parentMap = this.buildRelativeMaps();
+        const components = this.findMempoolComponents(parentMap);
         for (const component of components) {
-            this.createClusterFromTxids(component);
+            this.createClusterFromTxids(component, parentMap);
         }
     }
     buildRelativeMaps() {
-        this.parentMap.clear();
+        const parentMap = new Map();
         this.spentBy.clear();
         for (const txid in this.mempool) {
             const tx = this.mempool[txid];
@@ -125,22 +124,23 @@ class ClusterMempool {
                 }
             }
             if (txParents.size > 0) {
-                this.parentMap.set(txid, txParents);
+                parentMap.set(txid, txParents);
             }
         }
+        return parentMap;
     }
-    findMempoolComponents() {
+    findMempoolComponents(parentMap) {
         const visited = new Set();
         const components = [];
         for (const txid in this.mempool) {
             if (!visited.has(txid)) {
-                const component = this.dfsComponent(txid, visited);
+                const component = this.dfsComponent(txid, visited, parentMap);
                 components.push(component);
             }
         }
         return components;
     }
-    dfsComponent(startTxid, visited) {
+    dfsComponent(startTxid, visited, parentMap) {
         const component = new Set();
         const stack = [startTxid];
         while (stack.length > 0) {
@@ -148,7 +148,7 @@ class ClusterMempool {
             if (current !== undefined && !visited.has(current)) {
                 visited.add(current);
                 component.add(current);
-                const txParents = this.parentMap.get(current);
+                const txParents = parentMap.get(current);
                 if (txParents) {
                     for (const p of txParents) {
                         if (!visited.has(p)) {
@@ -175,7 +175,7 @@ class ClusterMempool {
     adjustedWeight(tx) {
         return Math.max(tx.weight, (tx.sigops || 0) * 20);
     }
-    createClusterFromTxids(txids) {
+    createClusterFromTxids(txids, parentMap) {
         const clusterId = this.nextClusterId++;
         const depgraph = new depgraph_1.DepGraph();
         const txMap = new Map();
@@ -189,7 +189,7 @@ class ClusterMempool {
             txMap.set(txid, clusterTx);
         }
         for (const txid of txids) {
-            const txParents = this.parentMap.get(txid);
+            const txParents = parentMap.get(txid);
             if (txParents) {
                 for (const parentTxid of txParents) {
                     if (txids.has(parentTxid)) {
@@ -275,26 +275,23 @@ class ClusterMempool {
         return relatives;
     }
     processRemovals(removed) {
-        for (const txid of removed) {
-            const tx = this.mempool[txid];
-            if (tx) {
-                for (const vin of tx.vin) {
-                    if (!vin.is_coinbase) {
-                        this.spentBy.delete(`${vin.txid}:${vin.vout}`);
+        for (const tx of removed) {
+            for (const vin of tx.vin) {
+                if (!vin.is_coinbase) {
+                    const spentOutpoint = `${vin.txid}:${vin.vout}`;
+                    if (this.spentBy.get(spentOutpoint) === tx.txid) {
+                        this.spentBy.delete(spentOutpoint);
                     }
                 }
             }
-            else if (this.txToCluster.has(txid)) {
-                logger_1.default.warn(`ClusterMempool.processRemovals: ${txid} missing from mempool, spentBy cleanup skipped`);
-            }
         }
-        for (const txid of removed) {
-            const match = this.getClusterForTx(txid);
+        for (const tx of removed) {
+            const match = this.getClusterForTx(tx.txid);
             if (match) {
                 match.cluster.depgraph.removeTransactions(new Set([match.clusterTx]));
-                match.cluster.txs.delete(txid);
+                match.cluster.txs.delete(tx.txid);
                 match.cluster.linearization = match.cluster.linearization.filter(t => t !== match.clusterTx);
-                this.txToCluster.delete(txid);
+                this.txToCluster.delete(tx.txid);
                 match.cluster.dirty = true;
             }
         }
@@ -350,6 +347,11 @@ class ClusterMempool {
     processAdditions(added) {
         for (const tx of added) {
             const txid = tx.txid;
+            // sanity check for duplicate transactions
+            if (this.getClusterForTx(txid) !== null) {
+                logger_1.default.warn(`ClusterMempool.processAdditions: ${txid} was already added, skipping`);
+                continue;
+            }
             for (const vin of tx.vin) {
                 if (!vin.is_coinbase) {
                     this.spentBy.set(`${vin.txid}:${vin.vout}`, txid);

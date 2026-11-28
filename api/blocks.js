@@ -522,7 +522,7 @@ class Blocks {
         if (config_1.default.MEMPOOL.CLUSTER_MEMPOOL) {
             mempool_1.default.clusterMempool?.applyMempoolChange({
                 added: [],
-                removed: txIds,
+                removed: transactions,
                 accelerations: mempool_2.default.getAccelerations(),
             });
         }
