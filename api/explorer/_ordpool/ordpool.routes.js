@@ -22,6 +22,14 @@ const ordpool_inscriptions_api_1 = __importDefault(require("./ordpool-inscriptio
 const ordpool_stamps_api_1 = __importDefault(require("./ordpool-stamps.api"));
 const ordpool_statistics_api_1 = __importDefault(require("./ordpool-statistics.api"));
 const ots_calendars_config_1 = require("./ots-calendars-config");
+/**
+ * Answers 500 without telling the client why: the cause (often a database
+ * error naming tables or columns) goes to the log only.
+ */
+function sendInternalError(res, handler, e) {
+    logger_1.default.err(`${handler} failed: ${e instanceof Error ? e.message : String(e)}`, 'Ordpool');
+    res.status(500).send('Internal server error.');
+}
 /** If the indexer hasn't recorded a per-block success in this many minutes,
  *  /api/v1/health/indexer-progress returns 503 and the heartbeat script
  *  (deploy-happyserver/scripts/healthcheck-ping.sh) skips its OK ping,
@@ -42,7 +50,12 @@ class GeneralOrdpoolRoutes {
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'ordpool/ots/block/:height', this.$getOtsBlock)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'ordpool/ots/upgrade/:calendar/:hash', this.$proxyOtsUpgrade)
             // Route-local express.raw so we receive the digest as a Buffer (not
-            // body-parser-mangled text). 256-byte cap; real OTS digests are 32 bytes.
+            // body-parser-mangled text). Its 256-byte cap (real OTS digests are 32
+            // bytes) holds for application/octet-stream, which the frontend sends.
+            // A JSON, urlencoded, text/plain or application/base64 body is parsed
+            // first by the global parsers in index.ts (10 MB each); express.raw then
+            // leaves it alone and $proxyOtsDigest refuses it with 400, because the
+            // body is not a Buffer.
             .post(config_1.default.MEMPOOL.API_URL_PREFIX + 'ordpool/ots/digest/:calendar', express_1.default.raw({ type: '*/*', limit: 256 }), this.$proxyOtsDigest)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'ordpool/ots/stamp-calendars', this.$getOtsStampCalendars)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'ordpool/alkanes/:block/:tx', this.$getAlkaneMetadata)
@@ -61,7 +74,7 @@ class GeneralOrdpoolRoutes {
             res.json(stats);
         }
         catch (e) {
-            res.status(500).send(e instanceof Error ? e.message : String(e));
+            sendInternalError(res, '$getOtsCalendars', e);
         }
     }
     /** Most-recent confirmed OTS commits across every calendar. */
@@ -75,7 +88,7 @@ class GeneralOrdpoolRoutes {
             res.json(rows);
         }
         catch (e) {
-            res.status(500).send(e instanceof Error ? e.message : String(e));
+            sendInternalError(res, '$getOtsRecent', e);
         }
     }
     /**
@@ -225,7 +238,7 @@ class GeneralOrdpoolRoutes {
             res.json(rows);
         }
         catch (e) {
-            res.status(500).send(e instanceof Error ? e.message : String(e));
+            sendInternalError(res, '$getOtsBlock', e);
         }
     }
     /** Single tx lookup. Always 200 with `{ found, row? }` so non-OTS txs
@@ -266,7 +279,7 @@ class GeneralOrdpoolRoutes {
             res.json({ found: true, row });
         }
         catch (e) {
-            res.status(500).send(e instanceof Error ? e.message : String(e));
+            sendInternalError(res, '$getOtsTx', e);
         }
     }
     /**
@@ -318,7 +331,7 @@ class GeneralOrdpoolRoutes {
             });
         }
         catch (e) {
-            res.status(500).send(e instanceof Error ? e.message : String(e));
+            sendInternalError(res, '$getIndexerProgress', e);
         }
     }
     // '1h' | 2h | '24h | '3d' | '1w' | '1m' | '3m' | '6m' | '1y' | '2y' | '3y' | '4y'
@@ -336,6 +349,10 @@ class GeneralOrdpoolRoutes {
     // https://ordpool.space/api/v1/ordpool/statistics/mints/3d/day
     // https://ordpool.space/api/v1/ordpool/statistics/mints/1y/day
     async $getOrdpoolStatistics(req, res) {
+        if (!ordpool_statistics_api_1.default.isChartType(req.params.type)) {
+            res.status(400).send('Unknown chart type.');
+            return;
+        }
         try {
             const type = req.params.type;
             const interval = req.params.interval;
@@ -347,7 +364,7 @@ class GeneralOrdpoolRoutes {
             res.json(statistics);
         }
         catch (e) {
-            res.status(500).send(e instanceof Error ? e.message : e);
+            sendInternalError(res, '$getOrdpoolStatistics', e);
         }
     }
     // GET https://ordpool.space/api/v1/ordpool/alkanes/2/0  -> DIESEL
@@ -381,7 +398,7 @@ class GeneralOrdpoolRoutes {
             });
         }
         catch (e) {
-            res.status(500).send(e instanceof Error ? e.message : String(e));
+            sendInternalError(res, '$getAlkaneMetadata', e);
         }
     }
     // Returns the per-tx square-size array for the Bitmap protocol's block

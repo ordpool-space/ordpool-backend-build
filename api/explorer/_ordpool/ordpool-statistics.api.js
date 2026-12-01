@@ -33,6 +33,10 @@ const logger_1 = __importDefault(require("../../../logger"));
 const get_sql_interval_1 = require("./get-sql-interval");
 const ordpool_stats_daily_1 = __importStar(require("./ordpool-stats-daily"));
 class OrdpoolStatisticsApi {
+    /** True for every chart type getOrdpoolStatistics serves; the route refuses anything else from the URL. */
+    isChartType(type) {
+        return (0, ordpool_stats_daily_1.isChartType)(type);
+    }
     async getOrdpoolStatistics(type, interval, aggregation) {
         const firstInscriptionHeight = (0, ordpool_parser_1.getFirstInscriptionHeight)(config_1.default.MEMPOOL.NETWORK);
         const sqlInterval = (0, get_sql_interval_1.getSqlInterval)(interval);

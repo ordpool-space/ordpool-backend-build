@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.getSatelliteRollupRead = exports.buildSatelliteUpsert = exports.satelliteRollupDdls = exports.SATELLITE_ROLLUPS = exports.rollupGroupBy = exports.getRollupSelectClause = exports.buildUpsertQuery = exports.rollupTableDdl = exports.getLiveSelectClause = exports.isRollupChart = exports.CHART_METRICS = void 0;
+exports.getSatelliteRollupRead = exports.buildSatelliteUpsert = exports.satelliteRollupDdls = exports.SATELLITE_ROLLUPS = exports.rollupGroupBy = exports.getRollupSelectClause = exports.buildUpsertQuery = exports.rollupTableDdl = exports.getLiveSelectClause = exports.isChartType = exports.isRollupChart = exports.CHART_METRICS = void 0;
 const ordpool_parser_1 = require("ordpool-parser");
 const config_1 = __importDefault(require("../../../config"));
 const database_1 = __importDefault(require("../../../database"));
@@ -20,7 +20,9 @@ const DOUBLE_COLS = new Set([
  * table shape, the backfill query and the rollup read query are all generated
  * from this, so they cannot drift.
  */
-exports.CHART_METRICS = {
+// Built on a null prototype: the chart type comes from the URL, and on a plain
+// object `constructor` or `__proto__` would resolve to Object's members.
+exports.CHART_METRICS = Object.assign(Object.create(null), {
     'mints': [
         { alias: 'cat21Mints', col: 'amounts_cat21_mint', agg: 'SUM' },
         { alias: 'inscriptionMints', col: 'amounts_inscription_mint', agg: 'SUM' },
@@ -98,13 +100,19 @@ exports.CHART_METRICS = {
         { alias: 'topMintCount', col: 'runes_top_mint_count', agg: 'MAX' },
         { alias: 'topMintCountNonUncommon', col: 'runes_top_mint_count_non_uncommon', agg: 'MAX' },
     ],
-};
+});
 /** True for chart types served by the daily rollup (everything except the
  *  satellite-table charts, which have their own tables + read paths). */
 function isRollupChart(type) {
     return Object.prototype.hasOwnProperty.call(exports.CHART_METRICS, type);
 }
 exports.isRollupChart = isRollupChart;
+/** True for every chart type the statistics route serves: the rollup charts
+ *  and the satellite-table charts. Anything else from the URL is refused. */
+function isChartType(type) {
+    return isRollupChart(type) || exports.SATELLITE_ROLLUPS.some((c) => c.chartType === type);
+}
+exports.isChartType = isChartType;
 /** The base MIN/MAX height + time columns every chart response carries. */
 const BASE_SELECT = `
       MIN(b.height) AS minHeight,

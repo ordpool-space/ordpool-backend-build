@@ -87,6 +87,7 @@ const ordpool_ots_txid_set_1 = __importDefault(require("./api/ordpool-ots-txid-s
 const ordpool_ots_poller_1 = __importDefault(require("./api/ordpool-ots-poller"));
 const ordpool_stats_daily_1 = __importDefault(require("./api/explorer/_ordpool/ordpool-stats-daily"));
 const ordpool_routes_1 = __importDefault(require("./api/explorer/_ordpool/ordpool.routes"));
+const hidden_content_1 = require("./api/explorer/_ordpool/hidden-content");
 const ordpool_indexer_1 = __importDefault(require("./ordpool-indexer"));
 class Server {
     wss;
@@ -131,6 +132,8 @@ class Server {
     /** @asyncSafe */
     async startServer(worker = false) {
         logger_1.default.notice(`Starting Mempool Server${worker ? ' (worker)' : ''}... (${backend_info_1.default.getShortCommitHash()})`);
+        // HACK --- Ordpool: report hidden-list entries that hide nothing
+        (0, hidden_content_1.checkHiddenList)();
         // Register cleanup listeners for exit events
         ['SIGHUP', 'SIGINT', 'SIGTERM', 'SIGUSR1', 'SIGUSR2'].forEach(event => {
             process.on(event, () => { this.forceExit(event); });
