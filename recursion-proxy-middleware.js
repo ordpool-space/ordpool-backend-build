@@ -26,8 +26,9 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.createRecursionProxyMiddleware = exports.isRecursionPath = exports.DEFAULT_ORD_RECURSION_URL = void 0;
+exports.createRecursionProxyMiddleware = exports.visitorIpToForward = exports.isLoopbackAddress = exports.isRecursionPath = exports.DEFAULT_ORD_RECURSION_URL = void 0;
 const http = __importStar(require("http"));
+const net_1 = require("net");
 const logger_1 = __importDefault(require("./logger"));
 // HACK --- Ordpool: answer the recursion endpoints from our ord instance.
 //
@@ -41,6 +42,13 @@ const logger_1 = __importDefault(require("./logger"));
 // `Access-Control-Allow-Origin: *`: the bytes are public on-chain data, as on
 // ord, and allowing only `null` would allow everyone anyway (any page can
 // sandbox itself).
+//
+// The visitor's IP goes along as `cf-connecting-ip`, so the ord instance's
+// per-client limit counts each visitor of a recursive inscription on their own
+// instead of all of them as one client (this backend). It is passed on only
+// when this backend got it from the Cloudflare tunnel itself: the socket peer
+// is loopback (the backend listens on 127.0.0.1, reached by cloudflared) and
+// the value is a plain IP address.
 //
 // Status, Content-Type and Cache-Control come from the ord instance. The
 // request goes out with `Accept-Encoding: identity`, so the body arrives
@@ -57,6 +65,28 @@ function isRecursionPath(path) {
         path.startsWith('/blockhash/'));
 }
 exports.isRecursionPath = isRecursionPath;
+/** True for an IPv4 or IPv6 loopback address, IPv4-mapped forms included. */
+function isLoopbackAddress(address) {
+    if (!address) {
+        return false;
+    }
+    const v4 = address.startsWith('::ffff:') ? address.slice('::ffff:'.length) : address;
+    return address === '::1' || ((0, net_1.isIP)(v4) === 4 && v4.startsWith('127.'));
+}
+exports.isLoopbackAddress = isLoopbackAddress;
+/**
+ * The visitor IP to pass on to the ord instance, or null: the request's
+ * `cf-connecting-ip` when the socket peer is loopback (the tunnel) and the
+ * header holds exactly one IP address.
+ */
+function visitorIpToForward(remoteAddress, header) {
+    if (!isLoopbackAddress(remoteAddress) || typeof header !== 'string') {
+        return null;
+    }
+    const ip = header.trim();
+    return (0, net_1.isIP)(ip) === 0 ? null : ip;
+}
+exports.visitorIpToForward = visitorIpToForward;
 /** The response headers relayed from the ord instance. */
 const RELAYED_HEADERS = ['content-type', 'cache-control'];
 function createRecursionProxyMiddleware(ordBaseUrl = exports.DEFAULT_ORD_RECURSION_URL) {
@@ -78,15 +108,20 @@ function createRecursionProxyMiddleware(ordBaseUrl = exports.DEFAULT_ORD_RECURSI
         if (!isRecursionPath(target.pathname)) {
             return next();
         }
+        const headers = {
+            'accept': req.headers.accept || '*/*',
+            'accept-encoding': 'identity',
+        };
+        const visitorIp = visitorIpToForward(req.socket.remoteAddress, req.headers['cf-connecting-ip']);
+        if (visitorIp !== null) {
+            headers['cf-connecting-ip'] = visitorIp;
+        }
         const proxyReq = http.request({
             host: ord.hostname,
             port: Number(ord.port || 80),
             path: target.pathname + target.search,
             method: req.method,
-            headers: {
-                'accept': req.headers.accept || '*/*',
-                'accept-encoding': 'identity',
-            },
+            headers,
         }, (ordRes) => {
             const headers = { 'access-control-allow-origin': '*' };
             for (const name of RELAYED_HEADERS) {
