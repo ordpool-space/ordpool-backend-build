@@ -20,6 +20,7 @@ const hidden_content_1 = require("./hidden-content");
 const ordpool_atomicals_api_1 = __importDefault(require("./ordpool-atomicals.api"));
 const ordpool_inscriptions_api_1 = __importDefault(require("./ordpool-inscriptions.api"));
 const ordpool_stamps_api_1 = __importDefault(require("./ordpool-stamps.api"));
+const ordpool_statistics_interface_1 = require("./ordpool-statistics-interface");
 const ordpool_statistics_api_1 = __importDefault(require("./ordpool-statistics.api"));
 const ots_calendars_config_1 = require("./ots-calendars-config");
 /**
@@ -353,10 +354,17 @@ class GeneralOrdpoolRoutes {
             res.status(400).send('Unknown chart type.');
             return;
         }
+        const { interval, aggregation } = req.params;
+        if (!(0, ordpool_statistics_interface_1.isInterval)(interval)) {
+            res.status(400).send('Unknown interval.');
+            return;
+        }
+        if (!(0, ordpool_statistics_interface_1.isAggregation)(aggregation)) {
+            res.status(400).send('Unknown aggregation.');
+            return;
+        }
         try {
             const type = req.params.type;
-            const interval = req.params.interval;
-            const aggregation = req.params.aggregation;
             const statistics = await ordpool_statistics_api_1.default.getOrdpoolStatistics(type, interval, aggregation);
             res.header('Pragma', 'public');
             res.header('Cache-control', 'public');
