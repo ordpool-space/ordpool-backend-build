@@ -8,6 +8,7 @@ const ordpool_parser_1 = require("ordpool-parser");
 const config_1 = __importDefault(require("../../../config"));
 const database_1 = __importDefault(require("../../../database"));
 const logger_1 = __importDefault(require("../../../logger"));
+const get_sql_interval_1 = require("./get-sql-interval");
 /** ordpool_stats columns that are DOUBLE (fee rates); everything else is INT. */
 const DOUBLE_COLS = new Set([
     'cat21_avg_fee_rate',
@@ -313,7 +314,7 @@ function buildSatelliteUpsert(cfg, firstInscriptionHeight, extraWhere) {
 exports.buildSatelliteUpsert = buildSatelliteUpsert;
 /** Read a satellite chart from its daily rollup (SUM the daily COUNTs), or null
  *  if `chartType` is not a satellite chart. */
-function getSatelliteRollupRead(chartType, sqlInterval, aggregation) {
+function getSatelliteRollupRead(chartType, interval, aggregation) {
     const cfg = exports.SATELLITE_ROLLUPS.find((c) => c.chartType === chartType);
     if (!cfg) {
         return null;
@@ -333,7 +334,7 @@ function getSatelliteRollupRead(chartType, sqlInterval, aggregation) {
     return `
     SELECT ${selectCols.join(',\n      ')}
     FROM ${cfg.rollupTable} d
-    WHERE d.day >= DATE_SUB(CURDATE(), INTERVAL ${sqlInterval})
+    WHERE ${(0, get_sql_interval_1.windowCondition)(interval, 'd.day', 'CURDATE()')}
     GROUP BY ${groupBy.join(', ')}
     ORDER BY minTime DESC`;
 }

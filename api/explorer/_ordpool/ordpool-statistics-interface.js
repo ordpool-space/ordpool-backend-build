@@ -7,7 +7,8 @@ exports.INTERVALS = [
     '1d', '3d', '7d',
     '1w', '2w', '3w',
     '1m', '3m', '6m',
-    '1y', '2y', '3y', '4y', // Years
+    '1y', '2y', '3y', '4y',
+    'all', // Since the first inscription
 ];
 /** Every aggregation the statistics route serves; it answers 400 for any other. */
 exports.AGGREGATIONS = ['block', 'hour', 'day', 'week', 'month', 'year'];
