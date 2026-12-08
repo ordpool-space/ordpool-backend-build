@@ -18,6 +18,7 @@ const ordpool_ots_user_agent_1 = require("../../ordpool-ots-user-agent");
 const OrdpoolSkippedBlocksRepository_1 = __importDefault(require("../../../repositories/OrdpoolSkippedBlocksRepository"));
 const hidden_content_1 = require("./hidden-content");
 const ordpool_atomicals_api_1 = __importDefault(require("./ordpool-atomicals.api"));
+const ordpool_content_encoding_1 = require("./ordpool-content-encoding");
 const ordpool_inscriptions_api_1 = __importDefault(require("./ordpool-inscriptions.api"));
 const ordpool_stamps_api_1 = __importDefault(require("./ordpool-stamps.api"));
 const ordpool_statistics_interface_1 = require("./ordpool-statistics-interface");
@@ -475,7 +476,7 @@ class GeneralOrdpoolRoutes {
                 res.status(404).send('Transaction or inscription not found.');
                 return;
             }
-            sendInscription(res, inscription);
+            sendInscription(res, inscription, (0, ordpool_content_encoding_1.requestAcceptEncoding)(req.headers?.['accept-encoding']));
         }
         catch (error) {
             // Never leak the upstream error string to a public response body; log it
@@ -521,7 +522,7 @@ class GeneralOrdpoolRoutes {
             }
             const previewInstructions = await ordpool_parser_1.InscriptionPreviewService.getPreview(inscription);
             if (previewInstructions.renderDirectly) {
-                sendInscription(res, inscription);
+                sendInscription(res, inscription, (0, ordpool_content_encoding_1.requestAcceptEncoding)(req.headers?.['accept-encoding']));
             }
             else {
                 sendPreview(res, previewInstructions);
@@ -602,7 +603,15 @@ class GeneralOrdpoolRoutes {
 // references it by absolute URL. This is strictly more permissive
 // than ord's default, so anything that renders on ord renders here unchanged.
 const INSCRIPTION_CONTENT_SECURITY_POLICY = "default-src 'self' https://ord.ordpool.space https://ordinals.com 'unsafe-eval' 'unsafe-inline' data: blob:";
-function sendInscription(res, inscription) {
+function sendInscription(res, inscription, acceptEncoding) {
+    // HACK -- Ordpool: ord's encoding negotiation, 406 for an encoding the
+    // request does not accept (ordpool-content-encoding.ts, mapping FLD-10).
+    // ord decides this before it looks at the body.
+    const encoding = (0, ordpool_content_encoding_1.decideContentEncoding)(inscription.getContentEncoding(), acceptEncoding);
+    if (encoding.kind === 'not-acceptable') {
+        res.status(406).send((0, ordpool_content_encoding_1.notAcceptableMessage)(encoding.encoding, acceptEncoding));
+        return;
+    }
     // HACK -- Ordpool: an inscription without a content type still has bytes,
     // and ord serves them. `content_response` in ord sets the header from
     // `inscription.content_type().and_then(..).unwrap_or("application/octet-stream")`
@@ -622,9 +631,8 @@ function sendInscription(res, inscription) {
         res.status(400).send('No content type available. Can\'t display inscription.');
         return;
     }
-    const contentEncoding = inscription.getContentEncoding();
-    if (contentEncoding) {
-        res.setHeader('Content-Encoding', contentEncoding);
+    if (encoding.kind === 'forward') {
+        res.setHeader('Content-Encoding', encoding.encoding);
     }
     res.setHeader('Content-Length', inscription.contentSize);
     // HACK -- Ordpool: cache-control for inscription content
