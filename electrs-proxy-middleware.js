@@ -26,12 +26,13 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.createElectrsProxyMiddleware = exports.broadcastLogObserver = exports.broadcastEndpointOf = exports.stripMaxTxs = exports.MAX_PROXIED_BODY_BYTES = exports.applyImmutableBlockCacheHeader = exports.isImmutableEsploraBlockPath = void 0;
+exports.createElectrsProxyMiddleware = exports.upstreamHeaders = exports.broadcastLogObserver = exports.broadcastEndpointOf = exports.stripMaxTxs = exports.MAX_PROXIED_BODY_BYTES = exports.applyImmutableBlockCacheHeader = exports.isImmutableEsploraBlockPath = void 0;
 const http = __importStar(require("http"));
 const logger_1 = __importDefault(require("./logger"));
 const ordpool_ots_flag_1 = require("./api/ordpool-ots-flag");
 const config_1 = __importDefault(require("./config"));
 const ordpool_broadcast_log_1 = require("./api/_ordpool/ordpool-broadcast-log");
+const esplora_fetch_1 = require("./api/_ordpool/esplora-fetch");
 // HACK --- Ordpool: cheap nginx replacement.
 // Mempool's upstream production runs nginx in front of backend + electrs to path-route
 // /api/v1/* → backend and /api/* → electrs (with the /api prefix stripped). We don't
@@ -97,7 +98,8 @@ exports.applyImmutableBlockCacheHeader = applyImmutableBlockCacheHeader;
 // Upstream can tell internal from external by source address; we cannot,
 // because cloudflared reaches this process over loopback, so every request
 // here is external and the block is unconditional. Our own backend talks to
-// electrs at ESPLORA.REST_API_URL directly and never goes through this proxy.
+// electrs directly (ESPLORA.UNIX_SOCKET_PATH or ESPLORA.REST_API_URL) and
+// never goes through this proxy.
 // Case-insensitive because Express route matching is.
 const INTERNAL_PATH = /^\/(v1\/)?internal(\/|$)/i;
 // Request bodies are capped at upstream nginx's `client_max_body_size 10m`
@@ -159,10 +161,36 @@ function broadcastLogObserver(electrsBaseUrl) {
     };
 }
 exports.broadcastLogObserver = broadcastLogObserver;
-function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLogObserver(electrsBaseUrl || 'http://127.0.0.1:3000')) {
+// rbitcoin's Esplora trusts `x-rbitcoin-client` on its unix listener and
+// keys a per-client join cache on it (`JoinClient`,
+// `crates/rbitcoin-esplora/src/server.rs`). A visitor who sets it could fill
+// that cache with random ids, so the proxy never forwards it.
+const DROPPED_CLIENT_HEADERS = ['x-rbitcoin-client'];
+/** The visitor's request headers as sent on to Esplora. */
+function upstreamHeaders(reqHeaders, host, identityEncoding) {
+    const headers = { ...reqHeaders, host };
+    for (const name of DROPPED_CLIENT_HEADERS) {
+        delete headers[name];
+    }
+    if (identityEncoding) {
+        headers['accept-encoding'] = 'identity';
+    }
+    return headers;
+}
+exports.upstreamHeaders = upstreamHeaders;
+/**
+ * `socketPath`: when set, the proxy reaches the Esplora server over this unix
+ * socket instead of `electrsBaseUrl`. It defaults to `ESPLORA.UNIX_SOCKET_PATH`,
+ * the setting the rest of the backend follows, because a server such as
+ * rbitcoin listens on either a socket or a TCP port, not both.
+ */
+function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLogObserver(electrsBaseUrl || 'http://127.0.0.1:3000'), socketPath = (0, esplora_fetch_1.esploraTarget)().socketPath) {
     const electrsHost = new URL(electrsBaseUrl || 'http://127.0.0.1:3000');
     const port = electrsHost.port || '80';
-    const hostHeader = `${electrsHost.hostname}:${port}`;
+    const hostHeader = socketPath ? 'localhost' : `${electrsHost.hostname}:${port}`;
+    const upstream = socketPath
+        ? { socketPath }
+        : { host: electrsHost.hostname, port: Number(port) };
     return (req, res, next) => {
         // HACK -- Ordpool: answer the browser CORS preflight here, so an OPTIONS
         // never reaches electrs. electrs has no OPTIONS route and 404s it; a 404
@@ -196,15 +224,12 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
         const broadcastEndpoint = broadcastEndpointOf(req.method, req.path);
         const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
         const proxyReq = http.request({
-            host: electrsHost.hostname,
-            port: Number(port),
+            ...upstream,
             path: stripMaxTxs(req.url),
             method: req.method,
             // A broadcast answer is read by the broadcast log, so it is asked for
             // uncompressed.
-            headers: broadcastEndpoint
-                ? { ...req.headers, host: hostHeader, 'accept-encoding': 'identity' }
-                : { ...req.headers, host: hostHeader },
+            headers: upstreamHeaders(req.headers, hostHeader, broadcastEndpoint !== null),
         }, (electrsRes) => {
             applyImmutableBlockCacheHeader(req.path, electrsRes);
             if (!injectOtsCommit) {

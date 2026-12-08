@@ -79,7 +79,9 @@ class BitcoinRoutes {
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'block/:hash/audit-summary', this.getBlockAuditSummary)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'block/:hash/tx/:txid/audit', this.$getBlockTxAuditSummary)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'blocks/tip/height', this.getBlockTipHeight)
-            .post(config_1.default.MEMPOOL.API_URL_PREFIX + 'psbt/addparents', this.postPsbtCompletion)
+            /* HACK -- Ordpool: no ordpool frontend calls psbt/addparents, and it does one tx lookup per PSBT input with no input cap.
+            .post(config.MEMPOOL.API_URL_PREFIX + 'psbt/addparents', this.postPsbtCompletion)
+            */
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'blocks-bulk/:from', this.getBlocksByBulk.bind(this))
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'blocks-bulk/:from/:to', this.getBlocksByBulk.bind(this))
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'chain-tips', this.getChainTips.bind(this))

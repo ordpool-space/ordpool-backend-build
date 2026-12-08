@@ -10,6 +10,7 @@ const ordpool_ots_txid_set_1 = __importDefault(require("./ordpool-ots-txid-set")
 const ordpool_ots_user_agent_1 = require("./ordpool-ots-user-agent");
 const ots_calendars_config_1 = require("./explorer/_ordpool/ots-calendars-config");
 const ordpool_fetch_1 = require("./ordpool-fetch");
+const esplora_fetch_1 = require("./_ordpool/esplora-fetch");
 const config_1 = __importDefault(require("../config"));
 const ordpool_ots_backfill_1 = require("./ordpool-ots-backfill");
 function withTrailingSlash(c) {
@@ -51,7 +52,9 @@ class OrdpoolOtsPoller {
     running = false;
     intervalMs = DEFAULT_INTERVAL_MS;
     inFlight = false; // de-overlap if a poll runs long
-    fetchImpl = (...args) => fetch(...args);
+    // Calendar requests go out over the network, electrs requests over its
+    // unix socket when one is configured (`esplora-fetch.ts`).
+    fetchImpl = (...args) => (0, esplora_fetch_1.esploraFetch)(...args);
     /** Test-only: swap in a deterministic fetch. */
     setFetch(impl) {
         this.fetchImpl = impl;

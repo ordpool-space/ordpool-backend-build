@@ -10,6 +10,7 @@ const OrdpoolOtsRepository_1 = __importDefault(require("../repositories/OrdpoolO
 const ordpool_ots_txid_set_1 = __importDefault(require("./ordpool-ots-txid-set"));
 const ordpool_ots_poller_1 = require("./ordpool-ots-poller");
 const ordpool_ots_user_agent_1 = require("./ordpool-ots-user-agent");
+const esplora_fetch_1 = require("./_ordpool/esplora-fetch");
 /** Hex of `OP_RETURN (0x6a) OP_PUSHBYTES_32 (0x20)`, i.e. the canonical OTS scriptPubKey prefix. */
 const OTS_OP_RETURN_PREFIX = '6a20';
 /**
@@ -48,7 +49,9 @@ exports.extractMerkleRoot = extractMerkleRoot;
  * instances per test.
  */
 class OrdpoolOtsBackfill {
-    fetchImpl = (...args) => fetch(...args);
+    // Calendar requests go out over the network, electrs requests over its
+    // unix socket when one is configured (`esplora-fetch.ts`).
+    fetchImpl = (...args) => (0, esplora_fetch_1.esploraFetch)(...args);
     esploraBase;
     constructor(esploraBase = config_1.default.ESPLORA.REST_API_URL) {
         this.esploraBase = esploraBase.replace(/\/$/, '');

@@ -7,6 +7,7 @@ exports.broadcastLogDeps = exports.recordBroadcast = exports.electrsTxFetcher = 
 const ordpool_parser_1 = require("ordpool-parser");
 const database_1 = __importDefault(require("../../database"));
 const logger_1 = __importDefault(require("../../logger"));
+const esplora_fetch_1 = require("./esplora-fetch");
 const TXID = /^[0-9a-f]{64}$/;
 /** The longest `Origin` stored; a real origin is far shorter. */
 exports.MAX_ORIGIN_LENGTH = 255;
@@ -63,7 +64,7 @@ exports.traitsOf = traitsOf;
 function electrsTxFetcher(electrsBaseUrl) {
     const base = electrsBaseUrl.replace(/\/+$/, '');
     return async (txid) => {
-        const res = await fetch(`${base}/tx/${txid}`);
+        const res = await (0, esplora_fetch_1.esploraFetch)(`${base}/tx/${txid}`);
         if (!res.ok) {
             throw new Error(`electrs /tx/${txid} answered ${res.status}`);
         }

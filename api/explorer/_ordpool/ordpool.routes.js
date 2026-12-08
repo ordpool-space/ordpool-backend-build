@@ -459,6 +459,11 @@ class GeneralOrdpoolRoutes {
             res.status(451).send('This content is unavailable.');
             return;
         }
+        // A malformed id is the caller's mistake: 400, and nothing in the error log.
+        if (!(0, ordpool_parser_1.isValidTxid)(inscriptionId) && !(0, ordpool_parser_1.isValidInscriptionId)(inscriptionId)) {
+            res.status(400).send('Invalid inscription ID.');
+            return;
+        }
         try {
             // A bare 64-hex txid (no `iN` suffix) means: return the first image-bearing
             // inscription in this tx. Used by the block-overview atlas, which doesn't know
@@ -501,6 +506,11 @@ class GeneralOrdpoolRoutes {
         // HACK -- Ordpool: hidden inscriptions are refused before decoding the witness.
         if ((0, hidden_content_1.isHidden)(inscriptionId)) {
             res.status(451).send('This content is unavailable.');
+            return;
+        }
+        // A malformed id is the caller's mistake: 400, and nothing in the error log.
+        if (!(0, ordpool_parser_1.isValidInscriptionId)(inscriptionId)) {
+            res.status(400).send('Invalid inscription ID.');
             return;
         }
         try {
