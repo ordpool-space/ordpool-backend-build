@@ -46,6 +46,7 @@ const ordpool_parser_1 = require("ordpool-parser");
 const bitcoin_client_1 = __importDefault(require("../../api/bitcoin/bitcoin-client"));
 const database_1 = __importDefault(require("../../database"));
 const logger_1 = __importDefault(require("../../logger"));
+const height_range_cli_1 = require("./height-range-cli");
 /** The ARC4-governed per-block counts the length-prefix bug could suppress.
  *  Compared field-wise, never summed: `stamp` is the STAMP total while the
  *  per-content-type and src721/src101 fields are distinct or breakdown counts,
@@ -103,14 +104,5 @@ async function detectMissedStamps(startHeight, endHeight) {
 }
 exports.detectMissedStamps = detectMissedStamps;
 if (require.main === module) {
-    const start = Number(process.env.START);
-    const end = Number(process.env.END);
-    if (!Number.isInteger(start) || !Number.isInteger(end) || start > end) {
-        // eslint-disable-next-line no-console
-        console.error('Usage: START=<firstStampHeight> END=<height> node detect-arc4-missed-stamps.js');
-        process.exit(1);
-    }
-    detectMissedStamps(start, end)
-        .then(() => process.exit(0))
-        .catch((e) => { logger_1.default.err(`detect-arc4 failed: ${e instanceof Error ? e.message : e}`, 'Ordpool'); process.exit(1); });
+    (0, height_range_cli_1.runHeightRangeScan)('detect-arc4', 'START=<firstStampHeight> END=<height> node detect-arc4-missed-stamps.js', detectMissedStamps);
 }

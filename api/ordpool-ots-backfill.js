@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.OrdpoolOtsBackfill = exports.extractMerkleRoot = exports.looksLikeCalendarCommit = void 0;
+exports.OrdpoolOtsBackfill = exports.commitFee = exports.extractMerkleRoot = exports.looksLikeCalendarCommit = void 0;
 const logger_1 = __importDefault(require("../logger"));
 const config_1 = __importDefault(require("../config"));
 const OrdpoolOtsRepository_1 = __importDefault(require("../repositories/OrdpoolOtsRepository"));
@@ -14,18 +14,20 @@ const esplora_fetch_1 = require("./_ordpool/esplora-fetch");
 /** Hex of `OP_RETURN (0x6a) OP_PUSHBYTES_32 (0x20)`, i.e. the canonical OTS scriptPubKey prefix. */
 const OTS_OP_RETURN_PREFIX = '6a20';
 /**
- * Decide whether `tx` looks like a calendar commit. Cheap structural test
- * matching opentimestamps-server stamper.py output (1 input, 2 outputs,
- * vout[1] is the canonical OP_RETURN+32-byte payload). False negatives are
- * acceptable (we just stop walking) -- false positives are not, so the
- * test is conservative.
+ * Decide whether `tx` looks like a calendar commit, the shape
+ * opentimestamps-server's stamper writes (stamper.py:241-264, server
+ * 1e955ea3): one input, then either [change, OP_RETURN] or, when the change
+ * would be dust after the fee (DUST = 330, stamper.py:32), [OP_RETURN] alone.
+ * The OP_RETURN is the canonical `OP_RETURN OP_PUSHBYTES_32 <root>` with
+ * value 0. False negatives are acceptable (we just stop walking), false
+ * positives are not, so the test is conservative. Mapping OTSAPI-05.
  */
 function looksLikeCalendarCommit(tx) {
     if (tx.vin.length !== 1)
         return false;
-    if (tx.vout.length !== 2)
+    if (tx.vout.length !== 1 && tx.vout.length !== 2)
         return false;
-    const opReturn = tx.vout[1];
+    const opReturn = tx.vout[tx.vout.length - 1];
     if (opReturn.value !== 0)
         return false;
     if (!opReturn.scriptpubkey)
@@ -38,11 +40,23 @@ function looksLikeCalendarCommit(tx) {
     return true;
 }
 exports.looksLikeCalendarCommit = looksLikeCalendarCommit;
-/** Extract the 32-byte Merkle root from a calendar-commit tx's OP_RETURN. */
+/** Extract the 32-byte Merkle root from a calendar-commit tx's OP_RETURN, its last output. */
 function extractMerkleRoot(tx) {
-    return tx.vout[1].scriptpubkey.slice(4); // strip the '6a20' prefix
+    return tx.vout[tx.vout.length - 1].scriptpubkey.slice(4); // strip the '6a20' prefix
 }
 exports.extractMerkleRoot = extractMerkleRoot;
+/**
+ * The fee a calendar commit paid and its rate in sat/vB with two decimals,
+ * read from the transaction itself (electrs `fee` and `weight`). The
+ * calendar's own JSON is not used for this: catallaxy reports 0 for txs that
+ * paid a real fee (mapping OTSAPI-06). `null` when electrs gave no fee.
+ */
+function commitFee(tx) {
+    if (typeof tx.fee !== 'number' || typeof tx.weight !== 'number' || tx.weight <= 0)
+        return null;
+    return { fee: tx.fee, feerate: (tx.fee / (tx.weight / 4)).toFixed(2) };
+}
+exports.commitFee = commitFee;
 /**
  * Module-level wrapper so unit tests can inject a deterministic fetch
  * implementation. Not exported as a singleton so tests can construct fresh
@@ -117,8 +131,12 @@ class OrdpoolOtsBackfill {
             }
             const merkleRoot = extractMerkleRoot(tx);
             if (tx.status?.confirmed && tx.status?.block_hash && tx.status?.block_height !== undefined && tx.status?.block_time !== undefined) {
-                const fee = tx.fee ?? 0;
-                const feerate = tx.weight ? (fee / (tx.weight / 4)).toFixed(2) : '0';
+                const paid = commitFee(tx);
+                if (!paid) {
+                    stats.stoppedReason = 'fetch-error';
+                    break;
+                }
+                const { fee, feerate } = paid;
                 await OrdpoolOtsRepository_1.default.upsertConfirmed({
                     txid: tx.txid,
                     calendar,
