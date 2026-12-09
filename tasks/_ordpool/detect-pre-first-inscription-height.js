@@ -27,9 +27,10 @@ exports.scan = exports.findInscriptions = exports.rpcFromEnv = void 0;
  *
  * Running it against production RPC is the maintainer's call. Check it first
  * on 767430, the positive control (ord's first inscriptions are there), then
- * the range:
- *   START=767430 END=767430 DELAY_MS=0 X15_RPC_HOST=... node dist/tasks/_ordpool/detect-pre-first-inscription-height.js
- *   START=709632 END=767429 DELAY_MS=200 X15_RPC_HOST=... node dist/tasks/_ordpool/detect-pre-first-inscription-height.js
+ * the range. On happysrv the build is the app root (/srv/ordpool-backend/app,
+ * no dist/ folder); in a local checkout it is backend/dist after the build:
+ *   START=767430 END=767430 DELAY_MS=0 X15_RPC_HOST=... node tasks/_ordpool/detect-pre-first-inscription-height.js
+ *   START=709632 END=767429 DELAY_MS=200 X15_RPC_HOST=... node tasks/_ordpool/detect-pre-first-inscription-height.js
  * START, END, DELAY_MS and the RPC variables are required, never defaulted.
  */
 const ordpool_parser_1 = require("ordpool-parser");

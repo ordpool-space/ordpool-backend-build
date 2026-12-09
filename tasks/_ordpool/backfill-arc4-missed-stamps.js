@@ -27,8 +27,10 @@ exports.backfill = void 0;
  * day. Week/month/year need no refresh -- they are read-time GROUP BYs over the
  * (now-corrected) daily rows, not stored tiers.
  *
+ * Run from the build root (on happysrv /srv/ordpool-backend/app, which has no
+ * dist/ folder; locally backend/dist):
  *   EXECUTE=1 INPUT=/path/to/detection-output.json \
- *     node dist/tasks/_ordpool/backfill-arc4-missed-stamps.js
+ *     node tasks/_ordpool/backfill-arc4-missed-stamps.js
  * where INPUT is { heights: number[], days: string[] } from the detection pass.
  */
 const ordpool_parser_1 = require("ordpool-parser");
