@@ -28,6 +28,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.createElectrsProxyMiddleware = exports.upstreamHeaders = exports.broadcastLogObserver = exports.broadcastEndpointOf = exports.publicQuery = exports.isPublicEsploraRoute = exports.MAX_PROXIED_BODY_BYTES = exports.applyImmutableBlockCacheHeader = exports.isImmutableEsploraBlockPath = void 0;
 const http = __importStar(require("http"));
+const sh_creates_fallback_1 = require("./api/_ordpool/sh-creates-fallback");
 const logger_1 = __importDefault(require("./logger"));
 const ordpool_ots_flag_1 = require("./api/ordpool-ots-flag");
 const config_1 = __importDefault(require("./config"));
@@ -216,9 +217,8 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
     const electrsHost = new URL(electrsBaseUrl || 'http://127.0.0.1:3000');
     const port = electrsHost.port || '80';
     const hostHeader = socketPath ? 'localhost' : `${electrsHost.hostname}:${port}`;
-    const upstream = socketPath
-        ? { socketPath }
-        : { host: electrsHost.hostname, port: Number(port) };
+    const tcpUpstream = { host: electrsHost.hostname, port: Number(port) };
+    const upstream = socketPath ? { socketPath } : tcpUpstream;
     return (req, res, next) => {
         // HACK -- Ordpool: answer the browser CORS preflight here, so an OPTIONS
         // never reaches electrs. electrs has no OPTIONS route and 404s it; a 404
@@ -255,15 +255,48 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
         const injectOtsCommit = req.method === 'GET' && TX_DETAIL_PATH.test(req.path);
         const broadcastEndpoint = broadcastEndpointOf(req.method, req.path);
         const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
+        // HACK -- Ordpool: an address query that the socket server refuses with
+        // rbitcoin's `--max-sh-creates` 503 is answered by electrs over TCP
+        // (`electrsBaseUrl`), see `sh-creates-fallback.ts`. Only with a socket
+        // configured; electrs on TCP alone has no such refusal.
+        const shFallback = socketPath !== null && req.method === 'GET' && (0, sh_creates_fallback_1.isAddressRoute)(req.path);
         const proxyReq = http.request({
             ...upstream,
             path: publicQuery(req.url),
             method: req.method,
-            // A broadcast answer is read by the broadcast log, so it is asked for
-            // uncompressed.
-            headers: upstreamHeaders(req.headers, hostHeader, broadcastEndpoint !== null),
+            // A broadcast answer is read by the broadcast log, and a refusal is
+            // read for its reason, so both are asked for uncompressed.
+            headers: upstreamHeaders(req.headers, hostHeader, broadcastEndpoint !== null || shFallback),
         }, (electrsRes) => {
             applyImmutableBlockCacheHeader(req.path, electrsRes);
+            if (shFallback && electrsRes.statusCode === 503) {
+                const chunks = [];
+                electrsRes.on('data', (c) => chunks.push(c));
+                electrsRes.on('end', () => {
+                    const body = Buffer.concat(chunks);
+                    if (!(0, sh_creates_fallback_1.isShCreatesCapRefusal)(503, body.toString('utf8'))) {
+                        res.writeHead(503, electrsRes.headers);
+                        res.end(body);
+                        return;
+                    }
+                    (0, sh_creates_fallback_1.logShCreatesFallback)('proxy', req.url);
+                    http.request({
+                        ...tcpUpstream,
+                        path: publicQuery(req.url),
+                        method: 'GET',
+                        headers: upstreamHeaders(req.headers, `${electrsHost.hostname}:${port}`, false),
+                    }, (fallbackRes) => {
+                        res.writeHead(fallbackRes.statusCode || 502, fallbackRes.headers);
+                        fallbackRes.pipe(res);
+                    }).on('error', (err) => {
+                        logger_1.default.warn(`electrs fallback error for ${req.method} ${req.url}: ${err.message}`);
+                        if (!res.headersSent) {
+                            res.status(502).send('electrs proxy error');
+                        }
+                    }).end();
+                });
+                return;
+            }
             if (!injectOtsCommit) {
                 res.writeHead(electrsRes.statusCode || 502, electrsRes.headers);
                 if (broadcastEndpoint) {

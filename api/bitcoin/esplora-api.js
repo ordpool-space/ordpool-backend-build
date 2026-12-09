@@ -28,6 +28,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 const config_1 = __importDefault(require("../../config"));
 const axios_1 = __importStar(require("axios"));
+const sh_creates_fallback_1 = require("../_ordpool/sh-creates-fallback");
 const http_1 = __importDefault(require("http"));
 const https_1 = __importDefault(require("https"));
 const logger_1 = __importDefault(require("../../logger"));
@@ -402,6 +403,14 @@ class FailoverRouter {
             ? this.requestConnection.post(url, data, axiosConfig)
             : this.requestConnection.get(url, axiosConfig)).then((response) => { host.failures = Math.max(0, host.failures - 1); return response.data; })
             .catch((e) => {
+            // HACK -- Ordpool: rbitcoin's `--max-sh-creates` refusal is not a host
+            // failure. That one request goes to electrs over TCP
+            // (`ESPLORA.REST_API_URL`), see `sh-creates-fallback.ts`.
+            if (host.socket && method === 'get' && (0, sh_creates_fallback_1.isAddressRoute)(path) && (0, sh_creates_fallback_1.isShCreatesCapRefusal)(e?.response?.status, e?.response?.data)) {
+                (0, sh_creates_fallback_1.logShCreatesFallback)('esplora-api', path);
+                return this.requestConnection.get(config_1.default.ESPLORA.REST_API_URL + path, { ...axiosConfig, socketPath: undefined })
+                    .then((response) => response.data);
+            }
             let fallbackHost = this.fallbackHost;
             if (e?.response?.status !== 404) {
                 logger_1.default.warn(`esplora request failed ${e?.response?.status} ${host.host}${path}`);
