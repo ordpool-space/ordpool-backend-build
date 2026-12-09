@@ -1261,9 +1261,9 @@ class Blocks {
      * Index a block if it's missing from the database. Returns the block after indexing
      * @asyncUnsafe
      */
-    async $indexBlockByHeight(height, skipDb = false) {
+    async $indexBlockByHeight(height, skipDb = false, ordpoolActivity = true) {
         if (common_1.Common.indexingEnabled() && !skipDb) {
-            const dbBlock = await BlocksRepository_1.default.$getBlockByHeight(height);
+            const dbBlock = await BlocksRepository_1.default.$getBlockByHeight(height, ordpoolActivity);
             if (dbBlock !== null) {
                 return dbBlock;
             }
@@ -1275,7 +1275,7 @@ class Blocks {
     /** @asyncUnsafe */
     async $handleReorgs(blockExtended, timer) {
         let forkTail = blockExtended;
-        let currentlyIndexed = await BlocksRepository_1.default.$getBlockByHeight(forkTail.height - 1);
+        let currentlyIndexed = await BlocksRepository_1.default.$getBlockByHeight(forkTail.height - 1, false); // HACK -- Ordpool: only .id is read
         this.updateTimerProgress(timer, `got block by height at previous tip ${forkTail.height - 1}`);
         // previous blockhash is not what we expected: there has been a reorg
         if (currentlyIndexed !== null && forkTail.previousblockhash !== currentlyIndexed.id) {
@@ -1296,7 +1296,7 @@ class Blocks {
                 await this.$getStrippedBlockTransactions(newBlock.id, true, true, newCpfpSummary, newBlock.height);
                 this.updateTimerProgress(timer, `reindexed block summary`);
                 forkTail = newBlock;
-                currentlyIndexed = await BlocksRepository_1.default.$getBlockByHeight(forkTail.height - 1);
+                currentlyIndexed = await BlocksRepository_1.default.$getBlockByHeight(forkTail.height - 1, false); // HACK -- Ordpool: only .id is read
                 this.updateTimerProgress(timer, `got block by height for ${forkTail.height - 1}`);
             }
             // rebuild the block cache
@@ -1340,9 +1340,9 @@ class Blocks {
      *
      * @asyncUnsafe
      */
-    async $indexBlock(hash, block, skipDb = false) {
+    async $indexBlock(hash, block, skipDb = false, ordpoolActivity = true) {
         if (common_1.Common.indexingEnabled() && !skipDb) {
-            const dbBlock = await BlocksRepository_1.default.$getBlockByHash(hash);
+            const dbBlock = await BlocksRepository_1.default.$getBlockByHash(hash, ordpoolActivity);
             if (dbBlock !== null) {
                 return dbBlock;
             }

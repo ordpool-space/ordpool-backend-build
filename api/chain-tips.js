@@ -166,7 +166,7 @@ class ChainTips {
                     staleBlock = await blocks_1.default.$getBlock(block.id, true);
                 }
                 if (staleBlock && needToCache) {
-                    const canonicalBlock = await blocks_1.default.$indexBlockByHeight(staleBlock.height);
+                    const canonicalBlock = await blocks_1.default.$indexBlockByHeight(staleBlock.height, false, false); // HACK -- Ordpool: the stale list shows fees, size, pool and time of the canonical block, no ordpool stats
                     this.staleTips[staleBlock.height] = {
                         height: staleBlock.height,
                         hash: staleBlock.id,
