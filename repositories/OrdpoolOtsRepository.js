@@ -66,6 +66,27 @@ class OrdpoolOtsRepository {
             throw e;
         }
     }
+    /**
+     * Confirmed rows stored with fee 0, oldest first. A calendar commit always
+     * pays a fee, so 0 is the stand-in the poller once took from a calendar's
+     * JSON (catallaxy reports 0; mapping OTSAPI-06). The repair pass rereads
+     * these from the transaction.
+     */
+    async getConfirmedTxidsWithZeroFee(limit) {
+        const [rows] = await database_1.default.query(`SELECT txid FROM ordpool_stats_ots
+        WHERE confirmed_at IS NOT NULL AND fee = 0
+        ORDER BY blockheight ASC, txid ASC
+        LIMIT ?`, [limit]);
+        return rows.map(r => r.txid);
+    }
+    /**
+     * Set the fee a commit paid, read from the transaction. Only a row still at
+     * fee 0 is touched, so a concurrent poller write is never overwritten.
+     */
+    async repairFee(txid, fee, feerate) {
+        const [result] = await database_1.default.query(`UPDATE ordpool_stats_ots SET fee = ?, feerate = ? WHERE txid = ? AND fee = 0`, [fee, feerate, txid]);
+        return (result?.affectedRows ?? 0) > 0;
+    }
     async getByTxid(txid) {
         const [rows] = await database_1.default.query(`SELECT txid, calendar, merkle_root, first_seen_at, confirmed_at,
               blockhash, blockheight, blocktime, fee, feerate

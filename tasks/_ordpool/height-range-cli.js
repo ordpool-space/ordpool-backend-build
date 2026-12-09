@@ -1,14 +1,11 @@
 "use strict";
-var __importDefault = (this && this.__importDefault) || function (mod) {
-    return (mod && mod.__esModule) ? mod : { "default": mod };
-};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.runHeightRangeScan = void 0;
-const logger_1 = __importDefault(require("../../logger"));
 /**
  * Entry point of a one-off height-range scan: reads START and END from the
  * environment (both required, never defaulted, START <= END), runs `scan`,
- * exits 0 on success and 1 on failure or bad input.
+ * exits 0 on success and 1 on failure or bad input. Writes to stderr, not the
+ * backend logger, so a scan that needs no backend config does not load it.
  */
 function runHeightRangeScan(name, usage, scan) {
     const start = Number(process.env.START);
@@ -20,6 +17,10 @@ function runHeightRangeScan(name, usage, scan) {
     }
     scan(start, end)
         .then(() => process.exit(0))
-        .catch((e) => { logger_1.default.err(`${name} failed: ${e instanceof Error ? e.message : e}`, 'Ordpool'); process.exit(1); });
+        .catch((e) => {
+        // eslint-disable-next-line no-console
+        console.error(`${name} failed: ${e instanceof Error ? e.message : e}`);
+        process.exit(1);
+    });
 }
 exports.runHeightRangeScan = runHeightRangeScan;
