@@ -22,7 +22,7 @@
  * Mapping row FLD-10 in `docs/ord-envelope-mapping.md`.
  */
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.requestAcceptEncoding = exports.notAcceptableMessage = exports.decideContentEncoding = exports.isAcceptableEncoding = void 0;
+exports.contentNotFoundMessage = exports.contentTypeHeader = exports.requestAcceptEncoding = exports.notAcceptableMessage = exports.decideContentEncoding = exports.isAcceptableEncoding = void 0;
 /** `http::HeaderValue::from_str`: rejects bytes below 0x20 except tab, and 0x7f. */
 function isHeaderValue(value) {
     for (const byte of Buffer.from(value, 'utf8')) {
@@ -80,3 +80,22 @@ function requestAcceptEncoding(value) {
     return Array.isArray(value) ? value.join(', ') : value;
 }
 exports.requestAcceptEncoding = requestAcceptEncoding;
+/**
+ * HACK -- Ordpool: ord's `/content` Content-Type (r.rs:302-308):
+ * `content_type().and_then(|ct| ct.parse().ok()).unwrap_or("application/octet-stream")`.
+ * A type that is no valid header value falls back. Node writes a header
+ * string as latin1, so the UTF-8 bytes of a non-ASCII type are handed over one
+ * byte per character, which puts ord's exact bytes on the wire.
+ */
+function contentTypeHeader(contentType) {
+    if (contentType === undefined || !isHeaderValue(contentType)) {
+        return 'application/octet-stream';
+    }
+    return Buffer.from(contentType, 'utf8').toString('latin1');
+}
+exports.contentTypeHeader = contentTypeHeader;
+/** ord's 404 for a body-less inscription: `ok_or_not_found(|| format!("inscription {id} content"))`. */
+function contentNotFoundMessage(inscriptionId) {
+    return `inscription ${inscriptionId} content not found`;
+}
+exports.contentNotFoundMessage = contentNotFoundMessage;

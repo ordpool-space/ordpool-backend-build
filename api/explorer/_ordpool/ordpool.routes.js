@@ -476,7 +476,7 @@ class GeneralOrdpoolRoutes {
                 res.status(404).send('Transaction or inscription not found.');
                 return;
             }
-            sendInscription(res, inscription, (0, ordpool_content_encoding_1.requestAcceptEncoding)(req.headers?.['accept-encoding']));
+            sendInscription(res, inscription, inscriptionId, (0, ordpool_content_encoding_1.requestAcceptEncoding)(req.headers?.['accept-encoding']));
         }
         catch (error) {
             // Never leak the upstream error string to a public response body; log it
@@ -522,7 +522,7 @@ class GeneralOrdpoolRoutes {
             }
             const previewInstructions = await ordpool_parser_1.InscriptionPreviewService.getPreview(inscription);
             if (previewInstructions.renderDirectly) {
-                sendInscription(res, inscription, (0, ordpool_content_encoding_1.requestAcceptEncoding)(req.headers?.['accept-encoding']));
+                sendInscription(res, inscription, inscriptionId, (0, ordpool_content_encoding_1.requestAcceptEncoding)(req.headers?.['accept-encoding']));
             }
             else {
                 sendPreview(res, previewInstructions);
@@ -603,7 +603,7 @@ class GeneralOrdpoolRoutes {
 // references it by absolute URL. This is strictly more permissive
 // than ord's default, so anything that renders on ord renders here unchanged.
 const INSCRIPTION_CONTENT_SECURITY_POLICY = "default-src 'self' https://ord.ordpool.space https://ordinals.com 'unsafe-eval' 'unsafe-inline' data: blob:";
-function sendInscription(res, inscription, acceptEncoding) {
+function sendInscription(res, inscription, requestedId, acceptEncoding) {
     // HACK -- Ordpool: ord's encoding negotiation, 406 for an encoding the
     // request does not accept (ordpool-content-encoding.ts, mapping FLD-10).
     // ord decides this before it looks at the body.
@@ -612,25 +612,18 @@ function sendInscription(res, inscription, acceptEncoding) {
         res.status(406).send((0, ordpool_content_encoding_1.notAcceptableMessage)(encoding.encoding, acceptEncoding));
         return;
     }
-    // HACK -- Ordpool: an inscription without a content type still has bytes,
-    // and ord serves them. `content_response` in ord sets the header from
-    // `inscription.content_type().and_then(..).unwrap_or("application/octet-stream")`
-    // (cat21-ord/src/subcommand/server/r.rs), so a missing content type picks a
-    // fallback header, it does not refuse the content. Real case:
-    // 4b9a822a..7553i0 is 35 bytes that ord returns 200 for and we returned 400.
-    // Only a body-less inscription still refuses here; ord answers 404 for that
-    // one, which is a separate difference (see TODOS P13).
-    const contentType = inscription.contentType;
-    if (contentType) {
-        res.setHeader('Content-Type', contentType);
-    }
-    else if (inscription.contentSize > 0) {
-        res.setHeader('Content-Type', 'application/octet-stream');
-    }
-    else {
-        res.status(400).send('No content type available. Can\'t display inscription.');
+    // HACK -- Ordpool: ord answers 404 (no-store) when the envelope has no body
+    // at all, whatever its content type, and serves an empty body with 200 when
+    // the body is present but empty (r.rs:333-335; mapping FLD-02, FLD-26).
+    if (!inscription.hasBody) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.status(404).send((0, ordpool_content_encoding_1.contentNotFoundMessage)(requestedId));
         return;
     }
+    // HACK -- Ordpool: a missing or unusable content type falls back to
+    // application/octet-stream, as in ord (r.rs:302-308). Real case:
+    // 4b9a822a..7553i0 is 35 bytes without a content type that ord serves.
+    res.setHeader('Content-Type', (0, ordpool_content_encoding_1.contentTypeHeader)(inscription.contentType));
     if (encoding.kind === 'forward') {
         res.setHeader('Content-Encoding', encoding.encoding);
     }
