@@ -24,6 +24,7 @@ const ordpool_inscriptions_api_1 = __importDefault(require("./ordpool-inscriptio
 const ordpool_stamps_api_1 = __importDefault(require("./ordpool-stamps.api"));
 const ordpool_statistics_interface_1 = require("./ordpool-statistics-interface");
 const ordpool_statistics_api_1 = __importDefault(require("./ordpool-statistics.api"));
+const esplora_proxy_limits_1 = require("../../_ordpool/esplora-proxy-limits");
 const ots_calendars_config_1 = require("./ots-calendars-config");
 /**
  * Answers 500 without telling the client why: the cause (often a database
@@ -62,11 +63,11 @@ class GeneralOrdpoolRoutes {
             .post(config_1.default.MEMPOOL.API_URL_PREFIX + 'ordpool/ots/digest/:calendar', express_1.default.raw({ type: '*/*', limit: 256 }), this.$proxyOtsDigest)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'ordpool/ots/stamp-calendars', this.$getOtsStampCalendars)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'ordpool/alkanes/:block/:tx', this.$getAlkaneMetadata)
-            .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'ordpool/bitmap/:height', this.$getBitmap)
-            .get('/content/:inscriptionId', this.getInscriptionContent)
-            .get('/preview/:inscriptionId', this.getInscriptionPreview)
-            .get('/stamp-content/:txid', this.getStampContent)
-            .get('/atomical-content/:txid', this.getAtomicalContent);
+            .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'ordpool/bitmap/:height', (0, esplora_proxy_limits_1.esploraVisitorSlot)('block'), this.$getBitmap)
+            .get('/content/:inscriptionId', esplora_proxy_limits_1.esploraClientContext, this.getInscriptionContent)
+            .get('/preview/:inscriptionId', esplora_proxy_limits_1.esploraClientContext, this.getInscriptionPreview)
+            .get('/stamp-content/:txid', esplora_proxy_limits_1.esploraClientContext, this.getStampContent)
+            .get('/atomical-content/:txid', esplora_proxy_limits_1.esploraClientContext, this.getAtomicalContent);
     }
     /** Per-calendar summary for the /ots/calendars dashboard. */
     // https://ordpool.space/api/v1/ordpool/ots/calendars
@@ -490,6 +491,10 @@ class GeneralOrdpoolRoutes {
             // Never leak the upstream error string to a public response body; log it
             // server-side. A not-found tx is already a 404 above ($fetchTxByTxid maps
             // esplora 404 / Core RPC -5 to undefined), so this branch is a genuine fault.
+            if (error instanceof esplora_proxy_limits_1.EsploraBusyError) {
+                (0, esplora_proxy_limits_1.sendBusy)(res);
+                return;
+            }
             logger_1.default.err('/content error: ' + (error instanceof Error ? error.message : error));
             res.status(500).send('Internal server error.');
         }
@@ -538,6 +543,10 @@ class GeneralOrdpoolRoutes {
             }
         }
         catch (error) {
+            if (error instanceof esplora_proxy_limits_1.EsploraBusyError) {
+                (0, esplora_proxy_limits_1.sendBusy)(res);
+                return;
+            }
             logger_1.default.err('/preview error: ' + (error instanceof Error ? error.message : error));
             res.status(500).send('Internal server error.');
         }
@@ -567,6 +576,10 @@ class GeneralOrdpoolRoutes {
             sendStamp(res, stamp);
         }
         catch (error) {
+            if (error instanceof esplora_proxy_limits_1.EsploraBusyError) {
+                (0, esplora_proxy_limits_1.sendBusy)(res);
+                return;
+            }
             logger_1.default.err('/stamp-content error: ' + (error instanceof Error ? error.message : error));
             res.status(500).send('Internal server error.');
         }
@@ -595,6 +608,10 @@ class GeneralOrdpoolRoutes {
             sendAtomicalFile(res, file);
         }
         catch (error) {
+            if (error instanceof esplora_proxy_limits_1.EsploraBusyError) {
+                (0, esplora_proxy_limits_1.sendBusy)(res);
+                return;
+            }
             logger_1.default.err('/atomical-content error: ' + (error instanceof Error ? error.message : error));
             res.status(500).send('Internal server error.');
         }

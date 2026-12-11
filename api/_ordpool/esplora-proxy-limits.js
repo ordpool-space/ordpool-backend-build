@@ -3,7 +3,8 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.startLimiterStatsLog = exports.EsploraProxyLimiter = exports.clientKey = exports.esploraRouteClass = exports.MAX_OUTSPENDS_TXIDS = exports.MAX_SUMMARY_LIMIT = exports.MAX_HISTORY_LIMIT = exports.esploraProxyLimitsFromConfig = exports.ESPLORA_ROUTE_CLASSES = void 0;
+exports.lookupTrackedTx = exports.currentEsploraClient = exports.esploraClientContext = exports.sendBusy = exports.esploraVisitorSlot = exports.withEsploraSlot = exports.EsploraBusyError = exports.sharedEsploraLimiter = exports.startLimiterStatsLog = exports.EsploraProxyLimiter = exports.clientKey = exports.esploraRouteClass = exports.MAX_OUTSPENDS_TXIDS = exports.MAX_SUMMARY_LIMIT = exports.MAX_HISTORY_LIMIT = exports.esploraProxyLimitsFromConfig = exports.ESPLORA_ROUTE_CLASSES = void 0;
+const async_hooks_1 = require("async_hooks");
 const net_1 = require("net");
 const config_1 = __importDefault(require("../../config"));
 const logger_1 = __importDefault(require("../../logger"));
@@ -221,3 +222,105 @@ function startLimiterStatsLog(limiter, intervalMs) {
     return t;
 }
 exports.startLimiterStatsLog = startLimiterStatsLog;
+// ---------------------------------------------------------------------------
+// The same limits for visitor requests the backend answers by calling Esplora
+// itself (block routes, bitmap, content of a transaction outside the mempool,
+// the websocket's track-tx, the broadcast log). One shared limiter counts them
+// together with the proxy, because all of it lands on the same Esplora server.
+// The backend's own loops (mempool sync, indexer, stats, OTS poller) never take
+// a slot.
+let shared = null;
+/** The limiter shared by the proxy and the visitor paths, with its journal line. Built from config at first use. */
+function sharedEsploraLimiter() {
+    if (!shared) {
+        const limits = esploraProxyLimitsFromConfig();
+        shared = new EsploraProxyLimiter(limits.classes);
+        startLimiterStatsLog(shared, limits.statsIntervalMs);
+    }
+    return shared;
+}
+exports.sharedEsploraLimiter = sharedEsploraLimiter;
+/** No slot of the class became free within its wait. Answer 503 with Retry-After. */
+class EsploraBusyError extends Error {
+    cls;
+    constructor(cls) {
+        super(`esplora ${cls} slots busy`);
+        this.cls = cls;
+        this.name = 'EsploraBusyError';
+    }
+}
+exports.EsploraBusyError = EsploraBusyError;
+/** Run `fn` holding a slot of `cls` for `client`; EsploraBusyError when none became free in time. */
+async function withEsploraSlot(cls, client, fn, limiter = sharedEsploraLimiter()) {
+    const release = await limiter.acquire(cls, client).granted;
+    if (!release) {
+        throw new EsploraBusyError(cls);
+    }
+    try {
+        return await fn();
+    }
+    finally {
+        release();
+    }
+}
+exports.withEsploraSlot = withEsploraSlot;
+/**
+ * Express middleware for a visitor route whose handler calls Esplora: the
+ * handler runs holding a slot of `cls` and the slot is freed when the response
+ * closes. A request that gets no slot in time is 503 with Retry-After; one whose
+ * client leaves while waiting leaves the queue.
+ */
+function esploraVisitorSlot(cls, limiter, retryAfterS) {
+    return (req, res, next) => {
+        const l = limiter ?? sharedEsploraLimiter();
+        const ticket = l.acquire(cls, clientKey(req.headers['cf-connecting-ip'], req.socket?.remoteAddress));
+        let release = null;
+        res.on('close', () => { if (release) {
+            release();
+        }
+        else {
+            ticket.cancel();
+        } });
+        ticket.granted.then((granted) => {
+            if (!granted) {
+                if (!res.headersSent && !res.destroyed) {
+                    sendBusy(res, retryAfterS);
+                }
+                return;
+            }
+            if (res.destroyed || res.writableEnded) {
+                granted();
+                return;
+            }
+            release = granted;
+            next();
+        });
+    };
+}
+exports.esploraVisitorSlot = esploraVisitorSlot;
+/** The 503 of a request that got no Esplora slot in time. */
+function sendBusy(res, retryAfterS = esploraProxyLimitsFromConfig().retryAfterS) {
+    res.setHeader('Retry-After', String(retryAfterS));
+    res.status(503).type('text/plain').send('busy, retry shortly');
+}
+exports.sendBusy = sendBusy;
+const visitorClient = new async_hooks_1.AsyncLocalStorage();
+/**
+ * Express middleware that records the visitor for the rest of the request, so
+ * a helper deep below (`ordpool-tx-fetch.helper.ts`) can take a slot only when
+ * it really calls Esplora (a transaction outside the mempool).
+ */
+function esploraClientContext(req, _res, next) {
+    visitorClient.run(clientKey(req.headers['cf-connecting-ip'], req.socket?.remoteAddress), () => next());
+}
+exports.esploraClientContext = esploraClientContext;
+/** The visitor of the current request, or undefined outside one (the backend's own work). */
+function currentEsploraClient() {
+    return visitorClient.getStore();
+}
+exports.currentEsploraClient = currentEsploraClient;
+/** The websocket's `track-tx` lookup of a txid outside the mempool: one Esplora read holding a slot of class tx for the connection's visitor. */
+function lookupTrackedTx(client, lookup, limiter) {
+    return withEsploraSlot('tx', client, lookup, limiter);
+}
+exports.lookupTrackedTx = lookupTrackedTx;

@@ -50,12 +50,20 @@ const cpfp_1 = require("../cpfp");
 const api_1 = require("../../utils/api");
 const pools_updater_1 = __importDefault(require("../../tasks/pools-updater"));
 const chain_tips_1 = __importDefault(require("../chain-tips"));
+const esplora_proxy_limits_1 = require("../_ordpool/esplora-proxy-limits"); // HACK -- Ordpool
 const TXID_REGEX = /^[a-f0-9]{64}$/i;
 const BLOCK_HASH_REGEX = /^[a-f0-9]{64}$/i;
 const ADDRESS_REGEX = /^[a-z0-9]{2,120}$/i;
 const SCRIPT_HASH_REGEX = /^([a-f0-9]{2})+$/i;
 class BitcoinRoutes {
     initRoutes(app) {
+        // HACK -- Ordpool: the block routes below call Esplora per visitor request;
+        // each runs holding a slot of the shared Esplora limiter, class block
+        // (api/_ordpool/esplora-proxy-limits.ts).
+        app.get([
+            'blocks', 'blocks/:height', 'block/:hash', 'block/:hash/summary', 'block/:hash/tx/:txid/summary',
+            'blocks-bulk/:from', 'blocks-bulk/:from/:to',
+        ].map((p) => config_1.default.MEMPOOL.API_URL_PREFIX + p), (0, esplora_proxy_limits_1.esploraVisitorSlot)('block'));
         app
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'transaction-times', this.getTransactionTimes)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'cpfp/:txId', this.$getCpfpInfo)

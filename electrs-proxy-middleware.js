@@ -254,9 +254,8 @@ exports.upstreamHeaders = upstreamHeaders;
  * the setting the rest of the backend follows, because a server such as
  * rbitcoin listens on either a socket or a TCP port, not both.
  */
-function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLogObserver(electrsBaseUrl || 'http://127.0.0.1:3000'), socketPath = (0, esplora_fetch_1.esploraTarget)().socketPath, limits = (0, esplora_proxy_limits_1.esploraProxyLimitsFromConfig)(), limiter = new esplora_proxy_limits_1.EsploraProxyLimiter(limits.classes)) {
+function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLogObserver(electrsBaseUrl || 'http://127.0.0.1:3000'), socketPath = (0, esplora_fetch_1.esploraTarget)().socketPath, limits = (0, esplora_proxy_limits_1.esploraProxyLimitsFromConfig)(), limiter = (0, esplora_proxy_limits_1.sharedEsploraLimiter)()) {
     const upstreamTimeoutMs = limits.upstreamTimeoutMs;
-    (0, esplora_proxy_limits_1.startLimiterStatsLog)(limiter, limits.statsIntervalMs);
     const electrsHost = new URL(electrsBaseUrl || 'http://127.0.0.1:3000');
     const port = electrsHost.port || '80';
     const hostHeader = socketPath ? 'localhost' : `${electrsHost.hostname}:${port}`;

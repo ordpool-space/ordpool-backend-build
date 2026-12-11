@@ -6,6 +6,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.$fetchTxByTxid = void 0;
 const bitcoin_api_factory_1 = __importDefault(require("../../bitcoin/bitcoin-api-factory"));
 const mempool_1 = __importDefault(require("../../mempool"));
+const esplora_proxy_limits_1 = require("../../_ordpool/esplora-proxy-limits");
 /**
  * Resolve a txid to an Esplora-shape transaction, preferring the in-memory
  * mempool entry and falling back to bitcoind RPC. Returns undefined when the
@@ -26,7 +27,11 @@ async function $fetchTxByTxid(txId) {
         return inMempool;
     }
     try {
-        return await bitcoin_api_factory_1.default.$getRawTransaction(txId, false, false, false);
+        // A visitor request (content routes) takes a slot of the shared Esplora
+        // limiter, class tx, for the call; EsploraBusyError passes to the route.
+        const client = (0, esplora_proxy_limits_1.currentEsploraClient)();
+        const fetch = () => bitcoin_api_factory_1.default.$getRawTransaction(txId, false, false, false);
+        return await (client === undefined ? fetch() : (0, esplora_proxy_limits_1.withEsploraSlot)('tx', client, fetch));
     }
     catch (error) {
         // Not found on either backend means the tx is neither in the mempool nor on

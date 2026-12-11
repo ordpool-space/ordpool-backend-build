@@ -1,5 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+const esplora_proxy_defaults_1 = require("./api/_ordpool/esplora-proxy-defaults"); // HACK -- Ordpool
 const configFromFile = require(process.env.MEMPOOL_CONFIG_FILE ? process.env.MEMPOOL_CONFIG_FILE : '../mempool-config.json');
 const defaults = {
     'MEMPOOL': {
@@ -179,26 +180,8 @@ const defaults = {
     'HIDDEN': {
         'INSCRIPTIONS': [],
     },
-    // HACK -- Ordpool: Esplora proxy limits. Global counts follow rbitcoin's
-    // capacity (15 store-read permits, one heavy lane); per client a small share.
-    'ESPLORA_PROXY': {
-        'ADDRESS_CONCURRENCY': 8,
-        'ADDRESS_PER_CLIENT': 2,
-        'ADDRESS_MAX_WAIT_MS': 10000,
-        'TX_CONCURRENCY': 64,
-        'TX_PER_CLIENT': 4,
-        'TX_MAX_WAIT_MS': 5000,
-        'BLOCK_CONCURRENCY': 32,
-        'BLOCK_PER_CLIENT': 4,
-        'BLOCK_MAX_WAIT_MS': 5000,
-        'BROADCAST_CONCURRENCY': 8,
-        'BROADCAST_PER_CLIENT': 2,
-        'BROADCAST_MAX_WAIT_MS': 10000,
-        'MAX_QUEUE': 1000,
-        'RETRY_AFTER_S': 5,
-        'UPSTREAM_TIMEOUT_MS': 15000,
-        'STATS_LOG_INTERVAL_MS': 300000,
-    },
+    // HACK -- Ordpool: Esplora proxy limits (api/_ordpool/esplora-proxy-defaults.ts).
+    'ESPLORA_PROXY': { ...esplora_proxy_defaults_1.ESPLORA_PROXY_DEFAULTS },
 };
 class Config {
     MEMPOOL;

@@ -8,6 +8,7 @@ const ordpool_parser_1 = require("ordpool-parser");
 const database_1 = __importDefault(require("../../database"));
 const logger_1 = __importDefault(require("../../logger"));
 const esplora_fetch_1 = require("./esplora-fetch");
+const esplora_proxy_limits_1 = require("./esplora-proxy-limits");
 const TXID = /^[0-9a-f]{64}$/;
 /** The longest `Origin` stored; a real origin is far shorter. */
 exports.MAX_ORIGIN_LENGTH = 255;
@@ -63,8 +64,10 @@ exports.traitsOf = traitsOf;
 /** The electrs `GET /tx/<txid>` reader for an electrs base URL. */
 function electrsTxFetcher(electrsBaseUrl) {
     const base = electrsBaseUrl.replace(/\/+$/, '');
+    // Each read holds a slot of the shared Esplora limiter, class broadcast,
+    // counted as one client: the log reads one transaction at a time anyway.
     return async (txid) => {
-        const res = await (0, esplora_fetch_1.esploraFetch)(`${base}/tx/${txid}`);
+        const res = await (0, esplora_proxy_limits_1.withEsploraSlot)('broadcast', 'broadcast-log', () => (0, esplora_fetch_1.esploraFetch)(`${base}/tx/${txid}`));
         if (!res.ok) {
             throw new Error(`electrs /tx/${txid} answered ${res.status}`);
         }

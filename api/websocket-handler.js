@@ -51,6 +51,7 @@ const wallets_1 = __importDefault(require("./services/wallets"));
 const cpfp_1 = require("./cpfp");
 const stratum_1 = __importDefault(require("./services/stratum"));
 const OrdpoolBlocksRepository_helper_1 = require("../repositories/OrdpoolBlocksRepository.helper");
+const esplora_proxy_limits_1 = require("./_ordpool/esplora-proxy-limits"); // HACK -- Ordpool
 // valid 'want' subscriptions
 const wantable = [
     'blocks',
@@ -147,6 +148,8 @@ class WebsocketHandler {
             server.on('connection', (client, req) => {
                 this.numConnected++;
                 client['remoteAddress'] = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown';
+                // HACK -- Ordpool: the visitor for the shared Esplora limiter (esplora-proxy-limits.ts).
+                client['esploraClient'] = (0, esplora_proxy_limits_1.clientKey)(req.headers['cf-connecting-ip'], req.socket?.remoteAddress);
                 client['msgTimestamps'] = [];
                 client.on('error', (e) => {
                     logger_1.default.info(`websocket client error from ${client['remoteAddress']}: ` + (e instanceof Error ? e.message : e));
@@ -243,7 +246,10 @@ class WebsocketHandler {
                                         }
                                         else {
                                             try {
-                                                const fullTx = await transaction_utils_1.default.$getMempoolTransactionExtended(client['track-tx'], true);
+                                                // HACK -- Ordpool: a txid outside the mempool is looked up in Esplora
+                                                // holding a slot of the shared limiter, class tx; upstream line kept below.
+                                                // const fullTx = await transactionUtils.$getMempoolTransactionExtended(client['track-tx'], true);
+                                                const fullTx = await (0, esplora_proxy_limits_1.lookupTrackedTx)(client['esploraClient'], () => transaction_utils_1.default.$getMempoolTransactionExtended(client['track-tx'], true));
                                                 // HACK -- Ordpool: strip-path -- attach OTS-commit tristate.
                                                 (0, ordpool_ots_flag_1.attachIsOtsCommit)(fullTx);
                                                 response['tx'] = JSON.stringify(fullTx);
