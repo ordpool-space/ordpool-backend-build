@@ -404,12 +404,17 @@ class FailoverRouter {
             : this.requestConnection.get(url, axiosConfig)).then((response) => { host.failures = Math.max(0, host.failures - 1); return response.data; })
             .catch((e) => {
             // HACK -- Ordpool: rbitcoin's `--max-sh-creates` refusal is not a host
-            // failure. That one request goes to electrs over TCP
-            // (`ESPLORA.REST_API_URL`), see `sh-creates-fallback.ts`.
-            if (host.socket && method === 'get' && (0, sh_creates_fallback_1.isAddressRoute)(path) && (0, sh_creates_fallback_1.isShCreatesCapRefusal)(e?.response?.status, e?.response?.data)) {
+            // failure. With `ESPLORA.SH_CREATES_FALLBACK_URL` set, that one request
+            // goes there over TCP (see `sh-creates-fallback.ts`); without it the
+            // refusal is thrown to the caller as it is.
+            const shFallbackUrl = config_1.default.ESPLORA.SH_CREATES_FALLBACK_URL;
+            if (host.socket && shFallbackUrl && method === 'get' && (0, sh_creates_fallback_1.isAddressRoute)(path) && (0, sh_creates_fallback_1.isShCreatesCapRefusal)(e?.response?.status, e?.response?.data)) {
                 (0, sh_creates_fallback_1.logShCreatesFallback)('esplora-api', path);
-                return this.requestConnection.get(config_1.default.ESPLORA.REST_API_URL + path, { ...axiosConfig, socketPath: undefined })
+                return this.requestConnection.get(shFallbackUrl.replace(/\/+$/, '') + path, { ...axiosConfig, socketPath: undefined })
                     .then((response) => response.data);
+            }
+            if (host.socket && (0, sh_creates_fallback_1.isShCreatesCapRefusal)(e?.response?.status, e?.response?.data)) {
+                throw e;
             }
             let fallbackHost = this.fallbackHost;
             if (e?.response?.status !== 404) {

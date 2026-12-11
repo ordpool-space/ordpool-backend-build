@@ -180,6 +180,12 @@ function publicQuery(url) {
     }
     const params = new URLSearchParams(url.slice(q + 1));
     const dropped = [...new Set(params.keys())].filter((k) => !isKeptQueryKey(params, k));
+    // On /txs/chain the cursor is a path segment; `after_txid` there is dropped
+    // like an unknown key (electrs ignores it, rbitcoin answers 400), so the
+    // public API is the same whichever Esplora server is behind it.
+    if (params.has('after_txid') && /\/txs\/chain(\/|$)/.test(url.slice(0, q)) && !dropped.includes('after_txid')) {
+        dropped.push('after_txid');
+    }
     for (const k of dropped) {
         params.delete(k);
     }
@@ -253,9 +259,18 @@ exports.upstreamHeaders = upstreamHeaders;
  * socket instead of `electrsBaseUrl`. It defaults to `ESPLORA.UNIX_SOCKET_PATH`,
  * the setting the rest of the backend follows, because a server such as
  * rbitcoin listens on either a socket or a TCP port, not both.
+ *
+ * `shCreatesFallbackUrl`: where an address query goes that the socket server
+ * refuses with rbitcoin's `--max-sh-creates` 503. It defaults to
+ * `ESPLORA.SH_CREATES_FALLBACK_URL`; empty means no fallback, and the 503
+ * reaches the client.
  */
-function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLogObserver(electrsBaseUrl || 'http://127.0.0.1:3000'), socketPath = (0, esplora_fetch_1.esploraTarget)().socketPath, limits = (0, esplora_proxy_limits_1.esploraProxyLimitsFromConfig)(), limiter = (0, esplora_proxy_limits_1.sharedEsploraLimiter)()) {
+function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLogObserver(electrsBaseUrl || 'http://127.0.0.1:3000'), socketPath = (0, esplora_fetch_1.esploraTarget)().socketPath, limits = (0, esplora_proxy_limits_1.esploraProxyLimitsFromConfig)(), limiter = (0, esplora_proxy_limits_1.sharedEsploraLimiter)(), shCreatesFallbackUrl = config_1.default.ESPLORA?.SH_CREATES_FALLBACK_URL || '') {
     const upstreamTimeoutMs = limits.upstreamTimeoutMs;
+    const fallbackHost = shCreatesFallbackUrl ? new URL(shCreatesFallbackUrl) : null;
+    const fallbackUpstream = fallbackHost
+        ? { host: fallbackHost.hostname, port: Number(fallbackHost.port || '80') }
+        : null;
     const electrsHost = new URL(electrsBaseUrl || 'http://127.0.0.1:3000');
     const port = electrsHost.port || '80';
     const hostHeader = socketPath ? 'localhost' : `${electrsHost.hostname}:${port}`;
@@ -365,12 +380,13 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
             const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
             // HACK -- Ordpool: an address query that the socket server refuses with
             // rbitcoin's `--max-sh-creates` 503 is answered by electrs over TCP
-            // (`electrsBaseUrl`), see `sh-creates-fallback.ts`. Only with a socket
-            // configured; electrs on TCP alone has no such refusal. A request with
+            // (`shCreatesFallbackUrl`), see `sh-creates-fallback.ts`. Only with a
+            // socket and a fallback configured; electrs on TCP alone has no such
+            // refusal, and without a fallback the 503 reaches the client. A request with
             // `limit` or `order` is not sent there: electrs ignores both and would
             // answer a different page in a different order with 200, so the refusal
             // reaches the client instead.
-            const shFallback = socketPath !== null && req.method === 'GET' && (0, sh_creates_fallback_1.isAddressRoute)(req.path) && !hasRbitcoinOnlyQuery(req.url);
+            const shFallback = socketPath !== null && fallbackUpstream !== null && req.method === 'GET' && (0, sh_creates_fallback_1.isAddressRoute)(req.path) && !hasRbitcoinOnlyQuery(req.url);
             const proxyReq = watch(http.request({
                 ...upstream,
                 path: publicQuery(req.url),
@@ -395,10 +411,10 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                             return;
                         }
                         watch(http.request({
-                            ...tcpUpstream,
+                            ...fallbackUpstream,
                             path: publicQuery(req.url),
                             method: 'GET',
-                            headers: upstreamHeaders(req.headers, `${electrsHost.hostname}:${port}`, false),
+                            headers: upstreamHeaders(req.headers, `${fallbackHost?.hostname}:${fallbackHost?.port || '80'}`, false),
                         }, (fallbackRes) => {
                             res.writeHead(fallbackRes.statusCode || 502, fallbackRes.headers);
                             fallbackRes.pipe(res);
