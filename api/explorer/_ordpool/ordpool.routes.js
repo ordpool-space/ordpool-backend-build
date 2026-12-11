@@ -25,6 +25,7 @@ const ordpool_stamps_api_1 = __importDefault(require("./ordpool-stamps.api"));
 const ordpool_statistics_interface_1 = require("./ordpool-statistics-interface");
 const ordpool_statistics_api_1 = __importDefault(require("./ordpool-statistics.api"));
 const esplora_proxy_limits_1 = require("../../_ordpool/esplora-proxy-limits");
+const ordpool_statistics_snapshots_1 = __importDefault(require("./ordpool-statistics-snapshots"));
 const ots_calendars_config_1 = require("./ots-calendars-config");
 /**
  * Answers 500 without telling the client why: the cause (often a database
@@ -372,17 +373,20 @@ class GeneralOrdpoolRoutes {
             res.status(400).send('Unknown aggregation.');
             return;
         }
-        try {
-            const type = req.params.type;
-            const statistics = await ordpool_statistics_api_1.default.getOrdpoolStatistics(type, interval, aggregation);
-            res.header('Pragma', 'public');
-            res.header('Cache-control', 'public');
-            res.setHeader('Expires', new Date(Date.now() + 1000 * 60).toUTCString());
-            res.json(statistics);
+        // The chart comes from memory (ordpool-statistics-snapshots.ts), never
+        // from MariaDB. Cache-Control is set by the cache-policy middleware.
+        const type = req.params.type;
+        const snapshot = ordpool_statistics_snapshots_1.default.get(type, interval, aggregation);
+        if (!snapshot) {
+            res.setHeader('Retry-After', '10');
+            res.status(503).type('text/plain').send('Statistics are being prepared.');
+            return;
         }
-        catch (e) {
-            sendInternalError(res, '$getOrdpoolStatistics', e);
-        }
+        res.setHeader('ETag', snapshot.etag);
+        res.setHeader('Last-Modified', new Date(snapshot.asOf).toUTCString());
+        res.setHeader('X-Ordpool-Stats-As-Of', new Date(snapshot.asOf).toISOString());
+        // Express answers a matching If-None-Match with 304 and no body (req.fresh).
+        res.type('application/json').send(snapshot.body);
     }
     // GET https://ordpool.space/api/v1/ordpool/alkanes/2/0  -> DIESEL
     async $getAlkaneMetadata(req, res) {

@@ -313,7 +313,8 @@ function buildSatelliteUpsert(cfg, firstInscriptionHeight, extraWhere) {
 }
 exports.buildSatelliteUpsert = buildSatelliteUpsert;
 /** Read a satellite chart from its daily rollup (SUM the daily COUNTs), or null
- *  if `chartType` is not a satellite chart. */
+ *  if `chartType` is not a satellite chart. Rows of one period are ordered by
+ *  the discriminator, so the same data always gives the same bytes. */
 function getSatelliteRollupRead(chartType, interval, aggregation) {
     const cfg = exports.SATELLITE_ROLLUPS.find((c) => c.chartType === chartType);
     if (!cfg) {
@@ -336,7 +337,7 @@ function getSatelliteRollupRead(chartType, interval, aggregation) {
     FROM ${cfg.rollupTable} d
     WHERE ${(0, get_sql_interval_1.windowCondition)(interval, 'd.day', 'CURDATE()')}
     GROUP BY ${groupBy.join(', ')}
-    ORDER BY minTime DESC`;
+    ORDER BY minTime DESC${cfg.discriminator ? `, d.${cfg.discriminator.col}` : ''}`;
 }
 exports.getSatelliteRollupRead = getSatelliteRollupRead;
 exports.REFRESH_INTERVAL_MS = 3 * 60 * 1000;
@@ -356,6 +357,8 @@ class OrdpoolStatsDaily {
     probed = new Set();
     /** When this process started: the reference for a table not yet refreshed. */
     bootAt;
+    /** Called after every refresh of all rollups that succeeded. */
+    refreshedListeners = [];
     constructor(now = Date.now) {
         this.now = now;
         this.bootAt = now();
@@ -375,6 +378,10 @@ class OrdpoolStatsDaily {
         this.timer = null;
         this.running = false;
     }
+    /** Run `fn` after every refresh of all rollups that succeeded. */
+    onRefreshed(fn) {
+        this.refreshedListeners.push(fn);
+    }
     /** One refresh of every rollup, the main table first. */
     async refreshAll() {
         if (this.inFlight)
@@ -389,6 +396,9 @@ class OrdpoolStatsDaily {
         }
         finally {
             this.inFlight = false;
+        }
+        for (const fn of this.refreshedListeners) {
+            fn();
         }
     }
     /** Full backfill the first time a table is empty, else refresh the trailing

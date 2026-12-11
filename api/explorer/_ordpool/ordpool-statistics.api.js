@@ -37,47 +37,66 @@ class OrdpoolStatisticsApi {
     isChartType(type) {
         return (0, ordpool_stats_daily_1.isChartType)(type);
     }
+    /** Every chart type the route serves, in a fixed order: the rollup charts, then the satellite charts. */
+    chartTypes() {
+        return [...Object.keys(ordpool_stats_daily_1.CHART_METRICS), ...ordpool_stats_daily_1.SATELLITE_ROLLUPS.map((c) => c.chartType)];
+    }
+    /** Whether a daily rollup table may be read (ordpool-stats-daily.ts `isReady`). */
+    isRollupReady(table) {
+        return ordpool_stats_daily_1.default.isReady(table);
+    }
+    /** The rows of one statistics query. */
+    async runQuery(sql) {
+        const [rows] = await database_1.default.query(sql);
+        return rows;
+    }
     async getOrdpoolStatistics(type, interval, aggregation) {
+        const plan = this.planOrdpoolStatistics(type, interval, aggregation);
+        // A rollup that is not ready yet falls back to the live query.
+        const sql = plan.kind === 'rollup' && !(await ordpool_stats_daily_1.default.isReady(plan.table)) ? plan.liveSql : plan.sql;
+        try {
+            const [rows] = await database_1.default.query(sql);
+            return rows;
+        }
+        catch (error) {
+            logger_1.default.err(`Error executing ${plan.kind} statistics query: ${error}`, 'Ordpool');
+            throw error;
+        }
+    }
+    /**
+     * The query that answers a chart: from a daily rollup table (`rollup`, with
+     * the live query for a rollup that is not ready) or live over the blocks
+     * (`live`). Historical day/week/month/year charts read the pre-aggregated
+     * daily rollup (milliseconds) instead of re-scanning every block in the
+     * window (~27s); block/hour over a long interval is coarsened to day.
+     * Satellite-table charts (atomical-ops, counterparty-messages, ots) get the
+     * same treatment; their short block/hour windows stay live.
+     */
+    planOrdpoolStatistics(type, interval, aggregation) {
         const firstInscriptionHeight = (0, ordpool_parser_1.getFirstInscriptionHeight)(config_1.default.MEMPOOL.NETWORK);
-        // Historical day/week/month/year charts read the pre-aggregated daily rollup
-        // (milliseconds) instead of re-scanning every block in the window (~27s).
-        // block/hour over a long interval is coarsened to day -- block-level over a
-        // year is tens of thousands of unreadable points anyway.
         const effectiveAggregation = this.coarsenAggregation(interval, aggregation);
         const useRollup = effectiveAggregation !== 'block' && effectiveAggregation !== 'hour';
-        // Satellite-table charts (atomical-ops, counterparty-messages, ots) get the
-        // same rollup treatment for day+ aggregation; short block/hour intervals stay
-        // on the live per-block breakdown/total query.
         const satellite = ordpool_stats_daily_1.SATELLITE_ROLLUPS.find((c) => c.chartType === type);
         if (satellite) {
-            const rollupSql = useRollup && await ordpool_stats_daily_1.default.isReady(satellite.rollupTable)
-                ? (0, ordpool_stats_daily_1.getSatelliteRollupRead)(type, interval, effectiveAggregation)
-                : null;
-            if (rollupSql) {
-                try {
-                    const [rows] = await database_1.default.query(rollupSql);
-                    return rows;
-                }
-                catch (error) {
-                    logger_1.default.err(`Error executing satellite rollup query: ${error}`, 'Ordpool');
-                    throw error;
-                }
-            }
+            let liveSql;
             if (type === 'atomical-ops') {
-                return this.getSatelliteBreakdown(firstInscriptionHeight, interval, aggregation, 'ordpool_stats_atomical_op', 'sat.operation', 'operation');
+                liveSql = this.satelliteBreakdownSql(firstInscriptionHeight, interval, aggregation, 'ordpool_stats_atomical_op', 'sat.operation', 'operation');
             }
-            if (type === 'counterparty-messages') {
-                return this.getSatelliteBreakdown(firstInscriptionHeight, interval, aggregation, 'ordpool_stats_counterparty', 'sat.message_type', 'messageType');
+            else if (type === 'counterparty-messages') {
+                liveSql = this.satelliteBreakdownSql(firstInscriptionHeight, interval, aggregation, 'ordpool_stats_counterparty', 'sat.message_type', 'messageType');
             }
-            // ordpool_stats_ots only carries confirmed-by-block rows once the poller's
-            // confirm step fills in blockhash/blockheight; pending rows (NULL blockhash)
-            // are filtered by the INNER JOIN.
-            return this.getSatelliteTotal(firstInscriptionHeight, interval, aggregation, 'ordpool_stats_ots');
+            else {
+                // ordpool_stats_ots only carries confirmed-by-block rows once the poller's
+                // confirm step fills in blockhash/blockheight; pending rows (NULL blockhash)
+                // are filtered by the INNER JOIN.
+                liveSql = this.satelliteTotalSql(firstInscriptionHeight, interval, aggregation, 'ordpool_stats_ots');
+            }
+            const rollupSql = useRollup ? (0, ordpool_stats_daily_1.getSatelliteRollupRead)(type, interval, effectiveAggregation) : null;
+            return rollupSql
+                ? { kind: 'rollup', table: satellite.rollupTable, sql: rollupSql, liveSql }
+                : { kind: 'live', sql: liveSql };
         }
-        if (useRollup && await ordpool_stats_daily_1.default.isReady()) {
-            return this.getFromRollup(type, interval, effectiveAggregation);
-        }
-        const query = `
+        const liveSql = `
       SELECT ${(0, ordpool_stats_daily_1.getLiveSelectClause)(type)}
       FROM blocks b
       LEFT JOIN ordpool_stats bos ON b.hash = bos.hash
@@ -86,33 +105,19 @@ class OrdpoolStatisticsApi {
       ${this.getGroupByClause(aggregation)}
       ORDER BY b.blockTimestamp DESC
     `;
-        try {
-            const [rows] = await database_1.default.query(query);
-            return rows;
+        if (!useRollup) {
+            return { kind: 'live', sql: liveSql };
         }
-        catch (error) {
-            logger_1.default.err(`Error executing query: ${error}`, 'Ordpool');
-            throw error;
-        }
-    }
-    /** Read a main (non-satellite) chart from the daily rollup: a GROUP BY over
-     *  ~700 immutable daily rows, indexed, no temp-table scan over 100k+ blocks. */
-    async getFromRollup(type, interval, aggregation) {
-        const query = `
+        // Read a main (non-satellite) chart from the daily rollup: a GROUP BY over
+        // ~700 immutable daily rows, indexed, no temp-table scan over 100k+ blocks.
+        const rollupSql = `
       SELECT ${(0, ordpool_stats_daily_1.getRollupSelectClause)(type)}
       FROM ordpool_stats_daily d
       WHERE ${(0, get_sql_interval_1.windowCondition)(interval, 'd.day', 'CURDATE()')}
-      ${(0, ordpool_stats_daily_1.rollupGroupBy)(aggregation)}
+      ${(0, ordpool_stats_daily_1.rollupGroupBy)(effectiveAggregation)}
       ORDER BY minTime DESC
     `;
-        try {
-            const [rows] = await database_1.default.query(query);
-            return rows;
-        }
-        catch (error) {
-            logger_1.default.err(`Error executing rollup query: ${error}`, 'Ordpool');
-            throw error;
-        }
+        return { kind: 'rollup', table: 'ordpool_stats_daily', sql: rollupSql, liveSql };
     }
     /** block/hour aggregation over a long interval produces thousands of
      *  unreadable points and a slow scan; coarsen to day past a small budget so
@@ -155,9 +160,9 @@ class OrdpoolStatisticsApi {
      *  satellite is joined on `sat.blockhash = b.hash`; rows whose blockhash
      *  is NULL (i.e. still pending, not yet confirmed) are filtered by the
      *  INNER JOIN. */
-    async getSatelliteTotal(firstInscriptionHeight, interval, aggregation, satelliteTable) {
+    satelliteTotalSql(firstInscriptionHeight, interval, aggregation, satelliteTable) {
         const groupByTime = this.getGroupByClause(aggregation).replace(/^GROUP BY/, '');
-        const query = `
+        return `
       SELECT
         MIN(b.height) AS minHeight,
         MAX(b.height) AS maxHeight,
@@ -171,25 +176,19 @@ class OrdpoolStatisticsApi {
       GROUP BY ${groupByTime}
       ORDER BY b.blockTimestamp DESC
     `;
-        try {
-            const [rows] = await database_1.default.query(query);
-            return rows;
-        }
-        catch (error) {
-            logger_1.default.err(`Error executing ${satelliteTable} total query: ${error}`, 'Ordpool');
-            throw error;
-        }
     }
     /** Per-discriminator breakdown for charts whose data lives in a satellite
      *  table (atomical-ops, counterparty-messages). Each chart has one row per
      *  (period, discriminator) combination: one ECharts series per distinct
-     *  discriminator value. Examples:
+     *  discriminator value. Rows are ordered newest period first, then by
+     *  discriminator, so the same data always gives the same bytes (and ETag).
+     *  Examples:
      *    atomical-ops          → discriminator = sat.operation
      *    counterparty-messages → discriminator = sat.message_type   */
-    async getSatelliteBreakdown(firstInscriptionHeight, interval, aggregation, satelliteTable, discriminatorCol, discriminatorAlias) {
+    satelliteBreakdownSql(firstInscriptionHeight, interval, aggregation, satelliteTable, discriminatorCol, discriminatorAlias) {
         // Strip the leading 'GROUP BY' so we can append our discriminator column.
         const groupByTime = this.getGroupByClause(aggregation).replace(/^GROUP BY/, '');
-        const query = `
+        return `
       SELECT
         MIN(b.height) AS minHeight,
         MAX(b.height) AS maxHeight,
@@ -202,16 +201,8 @@ class OrdpoolStatisticsApi {
       WHERE b.stale = 0 AND b.height >= ${firstInscriptionHeight}
         AND ${(0, get_sql_interval_1.windowCondition)(interval, 'b.blockTimestamp', 'NOW()')}
       GROUP BY ${groupByTime}, ${discriminatorCol}
-      ORDER BY b.blockTimestamp DESC
+      ORDER BY MAX(b.blockTimestamp) DESC, ${discriminatorCol}
     `;
-        try {
-            const [rows] = await database_1.default.query(query);
-            return rows;
-        }
-        catch (error) {
-            logger_1.default.err(`Error executing ${satelliteTable} breakdown query: ${error}`, 'Ordpool');
-            throw error;
-        }
     }
     getGroupByClause(aggregation) {
         switch (aggregation) {

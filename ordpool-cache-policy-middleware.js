@@ -12,6 +12,10 @@ const POLICIES = [
     { match: (p) => p.startsWith('/api/v1/mining/') && !p.startsWith('/api/v1/mining/pool/'), policy: { edge: 120, browser: 60 } },
     { match: (p) => p.startsWith('/api/v1/statistics/'), policy: { edge: 120, browser: 60 } },
     { match: (p) => p === '/api/v1/difficulty-adjustment', policy: { edge: 120, browser: 60 } },
+    // Ordpool statistics: answered from precomputed charts that move with every
+    // block and every minute (ordpool-statistics-snapshots.ts); at most about a
+    // minute behind at the edge, a stale copy served while one fetch refreshes.
+    { match: (p) => p.startsWith('/api/v1/ordpool/statistics/'), policy: { edge: 60, browser: 30, staleWhileRevalidate: 60 } },
 ];
 // NOTE: /api/v1/block/<hash> is intentionally NOT here. Unlike the raw-consensus
 // esplora /api/block/<hash> (immutable, handled in electrs-proxy-middleware), the
@@ -38,8 +42,10 @@ function ordpoolCachePolicy(req, res, next) {
     const originalWriteHead = res.writeHead.bind(res);
     res.writeHead = (...args) => {
         const status = (typeof args[0] === 'number' ? args[0] : res.statusCode) || 0;
-        if (status >= 200 && status < 300) {
-            res.setHeader('Cache-Control', `public, max-age=${policy.browser}, s-maxage=${policy.edge}`);
+        // A 304 carries the same Cache-Control as the 200 it confirms.
+        if ((status >= 200 && status < 300) || status === 304) {
+            const swr = policy.staleWhileRevalidate ? `, stale-while-revalidate=${policy.staleWhileRevalidate}` : '';
+            res.setHeader('Cache-Control', `public, max-age=${policy.browser}, s-maxage=${policy.edge}${swr}`);
             // Correct for compressed variants; never Vary on Cookie (that disables edge
             // caching). Append rather than replace, so we don't drop a Vary an upstream
             // handler already set (e.g. Origin/Accept from a future merge).
