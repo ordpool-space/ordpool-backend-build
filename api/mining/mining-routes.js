@@ -17,6 +17,7 @@ const AccelerationRepository_1 = __importDefault(require("../../repositories/Acc
 const acceleration_1 = __importDefault(require("../services/acceleration"));
 const api_1 = require("../../utils/api");
 const single_flight_cache_1 = require("../_ordpool/single-flight-cache");
+const mining_aggregates_1 = require("../_ordpool/mining-aggregates");
 // HACK -- Ordpool: cache the all-time block count used for the /mining/pools
 // X-total-count header. It is interval-independent and changes only ~once per
 // block (~10 min), but BlocksRepository.$blockCount(null, null) runs
@@ -44,6 +45,15 @@ function getCachedTotalBlockCount() {
 exports.getCachedTotalBlockCount = getCachedTotalBlockCount;
 class MiningRoutes {
     initRoutes(app) {
+        // HACK -- Ordpool: an interval outside the ones the charts send is 400
+        // before any route below runs (api/_ordpool/mining-aggregates.ts).
+        // `mining/hashrate/pools` without an interval matches
+        // `mining/hashrate/:interval` with interval "pools" and is refused too.
+        app.get([
+            'mining/pools/:interval', 'mining/hashrate/pools/:interval', 'mining/hashrate/:interval',
+            'mining/blocks/fees/:interval', 'mining/blocks/rewards/:interval', 'mining/blocks/fee-rates/:interval',
+            'mining/blocks/sizes-weights/:interval', 'mining/blocks/predictions/:interval', 'mining/difficulty-adjustments/:interval',
+        ].map((p) => config_1.default.MEMPOOL.API_URL_PREFIX + p), mining_aggregates_1.miningIntervalGuard);
         app
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'mining/pools', this.$listPools)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'mining/pools/:interval', this.$getPools)
@@ -194,7 +204,9 @@ class MiningRoutes {
     }
     async $getPoolsHistoricalHashrate(req, res) {
         try {
-            const hashrates = await HashratesRepository_1.default.$getPoolsWeeklyHashrate(req.params.interval);
+            // HACK -- Ordpool: shared aggregation cache (api/_ordpool/mining-aggregates.ts); upstream line kept below.
+            const hashrates = await (0, mining_aggregates_1.cachedMiningAggregate)(`pools-hashrate|${req.params.interval}`, () => HashratesRepository_1.default.$getPoolsWeeklyHashrate(req.params.interval));
+            // const hashrates = await HashratesRepository.$getPoolsWeeklyHashrate(req.params.interval);
             const blockCount = await getCachedTotalBlockCount();
             res.header('Pragma', 'public');
             res.header('Cache-control', 'public');
@@ -235,8 +247,12 @@ class MiningRoutes {
             logger_1.default.debug('Bitcoin Core is not available, using zeroed value for current hashrate and difficulty');
         }
         try {
-            const hashrates = await HashratesRepository_1.default.$getNetworkDailyHashrate(req.params.interval);
-            const difficulty = await DifficultyAdjustmentsRepository_1.default.$getAdjustments(req.params.interval, false);
+            // HACK -- Ordpool: shared aggregation cache (api/_ordpool/mining-aggregates.ts); upstream line kept below.
+            const hashrates = await (0, mining_aggregates_1.cachedMiningAggregate)(`network-hashrate|${req.params.interval}`, () => HashratesRepository_1.default.$getNetworkDailyHashrate(req.params.interval));
+            // const hashrates = await HashratesRepository.$getNetworkDailyHashrate(req.params.interval);
+            // HACK -- Ordpool: shared aggregation cache (api/_ordpool/mining-aggregates.ts); upstream line kept below.
+            const difficulty = await (0, mining_aggregates_1.cachedMiningAggregate)(`hashrate-difficulty|${req.params.interval}`, () => DifficultyAdjustmentsRepository_1.default.$getAdjustments(req.params.interval, false));
+            // const difficulty = await DifficultyAdjustmentsRepository.$getAdjustments(req.params.interval, false);
             const blockCount = await getCachedTotalBlockCount();
             res.header('Pragma', 'public');
             res.header('Cache-control', 'public');
@@ -255,7 +271,9 @@ class MiningRoutes {
     }
     async $getHistoricalBlockFees(req, res) {
         try {
-            const blockFees = await mining_1.default.$getHistoricalBlockFees(req.params.interval);
+            // HACK -- Ordpool: shared aggregation cache (api/_ordpool/mining-aggregates.ts); upstream line kept below.
+            const blockFees = await (0, mining_aggregates_1.cachedMiningAggregate)(`fees|${req.params.interval}`, () => mining_1.default.$getHistoricalBlockFees(req.params.interval));
+            // const blockFees = await mining.$getHistoricalBlockFees(req.params.interval);
             const blockCount = await getCachedTotalBlockCount();
             res.header('Pragma', 'public');
             res.header('Cache-control', 'public');
@@ -268,14 +286,25 @@ class MiningRoutes {
         }
     }
     async $getBlockFeesTimespan(req, res) {
+        // HACK -- Ordpool: the window is checked, widened to whole hours and served
+        // through the shared aggregation cache (api/_ordpool/mining-aggregates.ts);
+        // a malformed window is 400. Upstream lines kept below.
+        const span = (0, mining_aggregates_1.parseFeesTimespan)(req.query.from, req.query.to, Math.floor(Date.now() / 1000));
+        if (!span) {
+            res.status(400).type('text/plain').send('from and to must be unix seconds with from <= to.');
+            return;
+        }
         try {
-            if (!parseInt(req.query.from, 10) || !parseInt(req.query.to, 10)) {
-                throw new Error('Invalid timestamp range');
+            /*
+            if (!parseInt(req.query.from as string, 10) || !parseInt(req.query.to as string, 10)) {
+              throw new Error('Invalid timestamp range');
             }
-            if (parseInt(req.query.from, 10) > parseInt(req.query.to, 10)) {
-                throw new Error('from must be less than to');
+            if (parseInt(req.query.from as string, 10) > parseInt(req.query.to as string, 10)) {
+              throw new Error('from must be less than to');
             }
-            const blockFees = await mining_1.default.$getBlockFeesTimespan(parseInt(req.query.from, 10), parseInt(req.query.to, 10));
+            const blockFees = await mining.$getBlockFeesTimespan(parseInt(req.query.from as string, 10), parseInt(req.query.to as string, 10));
+            */
+            const blockFees = await (0, mining_aggregates_1.cachedMiningAggregate)(`fees-span|${span.from}|${span.to}`, () => mining_1.default.$getBlockFeesTimespan(span.from, span.to));
             res.header('Pragma', 'public');
             res.header('Cache-control', 'public');
             res.setHeader('Expires', new Date(Date.now() + 1000 * 60).toUTCString());
@@ -287,7 +316,9 @@ class MiningRoutes {
     }
     async $getHistoricalBlockRewards(req, res) {
         try {
-            const blockRewards = await mining_1.default.$getHistoricalBlockRewards(req.params.interval);
+            // HACK -- Ordpool: shared aggregation cache (api/_ordpool/mining-aggregates.ts); upstream line kept below.
+            const blockRewards = await (0, mining_aggregates_1.cachedMiningAggregate)(`rewards|${req.params.interval}`, () => mining_1.default.$getHistoricalBlockRewards(req.params.interval));
+            // const blockRewards = await mining.$getHistoricalBlockRewards(req.params.interval);
             const blockCount = await getCachedTotalBlockCount();
             res.header('Pragma', 'public');
             res.header('Cache-control', 'public');
@@ -301,7 +332,9 @@ class MiningRoutes {
     }
     async $getHistoricalBlockFeeRates(req, res) {
         try {
-            const blockFeeRates = await mining_1.default.$getHistoricalBlockFeeRates(req.params.interval);
+            // HACK -- Ordpool: shared aggregation cache (api/_ordpool/mining-aggregates.ts); upstream line kept below.
+            const blockFeeRates = await (0, mining_aggregates_1.cachedMiningAggregate)(`fee-rates|${req.params.interval}`, () => mining_1.default.$getHistoricalBlockFeeRates(req.params.interval));
+            // const blockFeeRates = await mining.$getHistoricalBlockFeeRates(req.params.interval);
             const blockCount = await getCachedTotalBlockCount();
             res.header('Pragma', 'public');
             res.header('Cache-control', 'public');
@@ -315,8 +348,12 @@ class MiningRoutes {
     }
     async $getHistoricalBlockSizeAndWeight(req, res) {
         try {
-            const blockSizes = await mining_1.default.$getHistoricalBlockSizes(req.params.interval);
-            const blockWeights = await mining_1.default.$getHistoricalBlockWeights(req.params.interval);
+            // HACK -- Ordpool: shared aggregation cache (api/_ordpool/mining-aggregates.ts); upstream line kept below.
+            const blockSizes = await (0, mining_aggregates_1.cachedMiningAggregate)(`sizes|${req.params.interval}`, () => mining_1.default.$getHistoricalBlockSizes(req.params.interval));
+            // const blockSizes = await mining.$getHistoricalBlockSizes(req.params.interval);
+            // HACK -- Ordpool: shared aggregation cache (api/_ordpool/mining-aggregates.ts); upstream line kept below.
+            const blockWeights = await (0, mining_aggregates_1.cachedMiningAggregate)(`weights|${req.params.interval}`, () => mining_1.default.$getHistoricalBlockWeights(req.params.interval));
+            // const blockWeights = await mining.$getHistoricalBlockWeights(req.params.interval);
             const blockCount = await getCachedTotalBlockCount();
             res.header('Pragma', 'public');
             res.header('Cache-control', 'public');
@@ -333,7 +370,9 @@ class MiningRoutes {
     }
     async $getDifficultyAdjustments(req, res) {
         try {
-            const difficulty = await DifficultyAdjustmentsRepository_1.default.$getRawAdjustments(req.params.interval, true);
+            // HACK -- Ordpool: shared aggregation cache (api/_ordpool/mining-aggregates.ts); upstream line kept below.
+            const difficulty = await (0, mining_aggregates_1.cachedMiningAggregate)(`difficulty-adjustments|${req.params.interval}`, () => DifficultyAdjustmentsRepository_1.default.$getRawAdjustments(req.params.interval, true));
+            // const difficulty = await DifficultyAdjustmentsRepository.$getRawAdjustments(req.params.interval, true);
             res.header('Pragma', 'public');
             res.header('Cache-control', 'public');
             res.setHeader('Expires', new Date(Date.now() + 1000 * 300).toUTCString());
@@ -344,8 +383,16 @@ class MiningRoutes {
         }
     }
     async $getRewardStats(req, res) {
+        // HACK -- Ordpool: 1 to MAX_REWARD_STATS_BLOCKS, else 400, and through the
+        // shared aggregation cache (api/_ordpool/mining-aggregates.ts).
+        const blockCount = (0, mining_aggregates_1.parseRewardStatsBlockCount)(req.params.blockCount);
+        if (blockCount === null) {
+            res.status(400).type('text/plain').send(`blockCount must be an integer from 1 to ${mining_aggregates_1.MAX_REWARD_STATS_BLOCKS}.`);
+            return;
+        }
         try {
-            const response = await mining_1.default.$getRewardStats(parseInt(req.params.blockCount, 10));
+            // const response = await mining.$getRewardStats(parseInt(req.params.blockCount, 10));
+            const response = await (0, mining_aggregates_1.cachedMiningAggregate)(`reward-stats|${blockCount}`, () => mining_1.default.$getRewardStats(blockCount));
             res.setHeader('Expires', new Date(Date.now() + 1000 * 60).toUTCString());
             res.json(response);
         }
@@ -355,8 +402,12 @@ class MiningRoutes {
     }
     async $getHistoricalBlocksHealth(req, res) {
         try {
-            const blocksHealth = await mining_1.default.$getBlocksHealthHistory(req.params.interval);
-            const blockCount = await BlocksAuditsRepository_1.default.$getBlocksHealthCount();
+            // HACK -- Ordpool: shared aggregation cache (api/_ordpool/mining-aggregates.ts); upstream line kept below.
+            const blocksHealth = await (0, mining_aggregates_1.cachedMiningAggregate)(`blocks-health|${req.params.interval}`, () => mining_1.default.$getBlocksHealthHistory(req.params.interval));
+            // const blocksHealth = await mining.$getBlocksHealthHistory(req.params.interval);
+            // HACK -- Ordpool: shared aggregation cache (api/_ordpool/mining-aggregates.ts); upstream line kept below.
+            const blockCount = await (0, mining_aggregates_1.cachedMiningAggregate)('blocks-health-count', () => BlocksAuditsRepository_1.default.$getBlocksHealthCount());
+            // const blockCount = await BlocksAuditsRepository.$getBlocksHealthCount();
             res.header('Pragma', 'public');
             res.header('Cache-control', 'public');
             res.header('X-total-count', blockCount.toString());
