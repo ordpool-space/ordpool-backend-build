@@ -26,7 +26,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.createElectrsProxyMiddleware = exports.upstreamHeaders = exports.broadcastLogObserver = exports.broadcastEndpointOf = exports.publicQuery = exports.hasRbitcoinOnlyQuery = exports.isPublicEsploraRoute = exports.MAX_PROXIED_BODY_BYTES = exports.applyImmutableBlockCacheHeader = exports.isImmutableEsploraBlockPath = void 0;
+exports.createElectrsProxyMiddleware = exports.upstreamHeaders = exports.broadcastLogObserver = exports.broadcastEndpointOf = exports.publicQuery = exports.hasRbitcoinOnlyQuery = exports.PAGING_NEEDS_RBITCOIN = exports.isPublicEsploraRoute = exports.MAX_PROXIED_BODY_BYTES = exports.applyImmutableBlockCacheHeader = exports.isImmutableEsploraBlockPath = void 0;
 const http = __importStar(require("http"));
 const sh_creates_fallback_1 = require("./api/_ordpool/sh-creates-fallback");
 const logger_1 = __importDefault(require("./logger"));
@@ -143,6 +143,8 @@ const QUERY_VALUE_SHAPES = new Map([
     ['limit', /^[0-9]{1,4}$/],
     ['order', /^(asc|desc)$/],
 ]);
+/** The 501 body for a paged history request while electrs is the upstream. */
+exports.PAGING_NEEDS_RBITCOIN = 'paging needs the rbitcoin upstream';
 /** Whether the public form of `url` carries a parameter only rbitcoin understands (`limit`, `order`). */
 function hasRbitcoinOnlyQuery(url) {
     const q = url.indexOf('?');
@@ -277,6 +279,13 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
         }
         if (!isPublicEsploraRoute(req.method, req.path)) {
             res.status(404).end();
+            return;
+        }
+        // HACK -- Ordpool: `limit` and `order` are rbitcoin's. Without a socket the
+        // upstream is electrs, which ignores both and would answer another page in
+        // another order with 200, so such a request is refused here.
+        if (socketPath === null && hasRbitcoinOnlyQuery(req.url)) {
+            res.status(501).type('text/plain').send(exports.PAGING_NEEDS_RBITCOIN);
             return;
         }
         const declaredLength = Number(req.headers['content-length']);
