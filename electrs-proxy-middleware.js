@@ -26,7 +26,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.createElectrsProxyMiddleware = exports.upstreamHeaders = exports.broadcastLogObserver = exports.broadcastEndpointOf = exports.publicQuery = exports.hasRbitcoinOnlyQuery = exports.PAGING_NEEDS_RBITCOIN = exports.isPublicEsploraRoute = exports.MAX_PROXIED_BODY_BYTES = exports.applyImmutableBlockCacheHeader = exports.isImmutableEsploraBlockPath = void 0;
+exports.createElectrsProxyMiddleware = exports.upstreamHeaders = exports.broadcastLogObserver = exports.broadcastEndpointOf = exports.publicQuery = exports.hasRbitcoinOnlyQuery = exports.PAGING_NEEDS_RBITCOIN = exports.isPublicEsploraRoute = exports.MAX_PROXIED_BODY_BYTES = exports.applyTxCacheHeader = exports.TX_CACHE_CONTROL = exports.applyImmutableBlockCacheHeader = exports.isImmutableEsploraBlockPath = void 0;
 const http = __importStar(require("http"));
 const sh_creates_fallback_1 = require("./api/_ordpool/sh-creates-fallback");
 const logger_1 = __importDefault(require("./logger"));
@@ -92,6 +92,57 @@ function applyImmutableBlockCacheHeader(reqPath, electrsRes) {
     delete electrsRes.headers['pragma'];
 }
 exports.applyImmutableBlockCacheHeader = applyImmutableBlockCacheHeader;
+// HACK -- Ordpool: Cache-Control for the transaction routes. rbitcoin sends
+// none, and once /api/tx/ is in the Cloudflare Cache Rule (respect origin) a
+// path without one would get Cloudflare's default TTL. So every GET under
+// /tx/<txid> gets an explicit header, overriding whatever the server sent:
+// - /tx/<txid>, confirmed: an hour at the edge (a reorg deeper than that is
+//   not expected to matter for a transaction page), a minute in the browser;
+// - /tx/<txid>, unconfirmed or unknown: 5 s, it may confirm or be replaced;
+// - /tx/<txid>/hex: the bytes of a txid are fixed once it is in a block and
+//   change at most in the witness before that; a day at the edge, an hour in
+//   the browser;
+// - /tx/<txid>/status and /outspend/<n>: change on confirmation and on a
+//   spend, 5 s;
+// - any non-2xx (a transaction not seen yet may exist a moment later): no-store.
+const TX_ROUTE = /^\/tx\/[0-9a-f]{64}(\/hex|\/status|\/outspend\/\d+)?$/i;
+exports.TX_CACHE_CONTROL = {
+    confirmed: 'public, max-age=60, s-maxage=3600',
+    unconfirmed: 'public, max-age=5, s-maxage=5',
+    hex: 'public, max-age=3600, s-maxage=86400',
+    mutable: 'public, max-age=5, s-maxage=5',
+    error: 'no-store',
+};
+/**
+ * Set the Cache-Control of a GET transaction route on `headers` (the Esplora
+ * server's response headers, mutated in place). `confirmed` is the parsed
+ * `status.confirmed` of a /tx/<txid> body, undefined when not read.
+ * Other paths are left alone.
+ */
+function applyTxCacheHeader(reqPath, statusCode, headers, confirmed) {
+    const m = TX_ROUTE.exec(reqPath);
+    if (!m) {
+        return;
+    }
+    const status = statusCode || 0;
+    let value;
+    if (status < 200 || status >= 300) {
+        value = exports.TX_CACHE_CONTROL.error;
+    }
+    else if (m[1] === '/hex') {
+        value = exports.TX_CACHE_CONTROL.hex;
+    }
+    else if (m[1]) {
+        value = exports.TX_CACHE_CONTROL.mutable;
+    }
+    else {
+        value = confirmed === true ? exports.TX_CACHE_CONTROL.confirmed : exports.TX_CACHE_CONTROL.unconfirmed;
+    }
+    headers['cache-control'] = value;
+    delete headers['expires'];
+    delete headers['pragma'];
+}
+exports.applyTxCacheHeader = applyTxCacheHeader;
 // HACK -- Ordpool: the access rules upstream's nginx applies in front of this
 // split, which a plain path-router loses.
 //
@@ -391,11 +442,15 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                 ...upstream,
                 path: publicQuery(req.url),
                 method: req.method,
-                // A broadcast answer is read by the broadcast log, and a refusal is
-                // read for its reason, so both are asked for uncompressed.
-                headers: upstreamHeaders(req.headers, hostHeader, broadcastEndpoint !== null || shFallback),
+                // A broadcast answer is read by the broadcast log, a refusal is read
+                // for its reason, and a tx detail is read for isOtsCommit and its
+                // confirmation (Cache-Control), so all three are asked for uncompressed.
+                headers: upstreamHeaders(req.headers, hostHeader, broadcastEndpoint !== null || shFallback || injectOtsCommit),
             }, (electrsRes) => {
                 applyImmutableBlockCacheHeader(req.path, electrsRes);
+                if (req.method === 'GET') {
+                    applyTxCacheHeader(req.path, electrsRes.statusCode, electrsRes.headers);
+                }
                 if (shFallback && electrsRes.statusCode === 503) {
                     const chunks = [];
                     electrsRes.on('data', (c) => chunks.push(c));
@@ -484,6 +539,7 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                         (0, ordpool_ots_flag_1.attachIsOtsCommit)(tx);
                         const out = Buffer.from(JSON.stringify(tx));
                         const headers = { ...electrsRes.headers };
+                        applyTxCacheHeader(req.path, status, headers, tx.status?.confirmed === true);
                         headers['content-length'] = String(out.length);
                         delete headers['transfer-encoding'];
                         res.writeHead(status, headers);
