@@ -7,6 +7,7 @@ const mempool_1 = __importDefault(require("../mempool"));
 const logger_1 = __importDefault(require("../../logger"));
 const common_1 = require("../common");
 const statistics_api_1 = __importDefault(require("./statistics-api"));
+const loop_stall_monitor_1 = __importDefault(require("../_ordpool/loop-stall-monitor")); // HACK -- Ordpool: event-loop stall journal
 class Statistics {
     intervalTimer;
     lastRun = 0;
@@ -20,9 +21,11 @@ class Statistics {
         const nextInterval = new Date(now.getFullYear(), now.getMonth(), now.getDate(), now.getHours(), Math.floor(now.getMinutes() / 1) * 1 + 1, 0, 0);
         const difference = nextInterval.getTime() - now.getTime();
         setTimeout(() => {
-            void this.runStatistics();
+            // HACK -- Ordpool: named span for the stall journal; upstream: void this.runStatistics();
+            void loop_stall_monitor_1.default.span('statistics.runStatistics', () => this.runStatistics());
             this.intervalTimer = setInterval(() => {
-                void this.runStatistics(true);
+                // HACK -- Ordpool: named span; upstream: void this.runStatistics(true);
+                void loop_stall_monitor_1.default.span('statistics.runStatistics', () => this.runStatistics(true));
             }, 1 * 60 * 1000);
         }, difference);
     }

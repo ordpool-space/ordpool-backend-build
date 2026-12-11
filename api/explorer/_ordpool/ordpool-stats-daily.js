@@ -9,6 +9,7 @@ const config_1 = __importDefault(require("../../../config"));
 const database_1 = __importDefault(require("../../../database"));
 const logger_1 = __importDefault(require("../../../logger"));
 const get_sql_interval_1 = require("./get-sql-interval");
+const loop_stall_monitor_1 = __importDefault(require("../../_ordpool/loop-stall-monitor"));
 /** ordpool_stats columns that are DOUBLE (fee rates); everything else is INT. */
 const DOUBLE_COLS = new Set([
     'cat21_avg_fee_rate',
@@ -369,7 +370,8 @@ class OrdpoolStatsDaily {
         this.running = true;
         this.refreshAll().catch((e) => logger_1.default.err('ordpool daily rollup first tick failed: ' + errMsg(e), 'Ordpool'));
         this.timer = setInterval(() => {
-            this.refreshAll().catch((e) => logger_1.default.err('ordpool daily rollup tick failed: ' + errMsg(e), 'Ordpool'));
+            loop_stall_monitor_1.default.span('ordpoolStatsDaily.refreshAll', () => this.refreshAll())
+                .catch((e) => logger_1.default.err('ordpool daily rollup tick failed: ' + errMsg(e), 'Ordpool'));
         }, exports.REFRESH_INTERVAL_MS);
     }
     stop() {
