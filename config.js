@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 const esplora_proxy_defaults_1 = require("./api/_ordpool/esplora-proxy-defaults"); // HACK -- Ordpool
+const websocket_connection_limits_1 = require("./api/_ordpool/websocket-connection-limits"); // HACK -- Ordpool
 const configFromFile = require(process.env.MEMPOOL_CONFIG_FILE ? process.env.MEMPOOL_CONFIG_FILE : '../mempool-config.json');
 const defaults = {
     'MEMPOOL': {
@@ -183,6 +184,8 @@ const defaults = {
     },
     // HACK -- Ordpool: Esplora proxy limits (api/_ordpool/esplora-proxy-defaults.ts).
     'ESPLORA_PROXY': { ...esplora_proxy_defaults_1.ESPLORA_PROXY_DEFAULTS },
+    // HACK -- Ordpool: websocket limits (api/_ordpool/websocket-connection-limits.ts).
+    'WEBSOCKET_LIMITS': { ...websocket_connection_limits_1.WEBSOCKET_LIMITS_DEFAULTS },
 };
 class Config {
     MEMPOOL;
@@ -207,6 +210,7 @@ class Config {
     STRATUM;
     HIDDEN; // HACK -- Ordpool: hidden inscriptions
     ESPLORA_PROXY; // HACK -- Ordpool: Esplora proxy limits
+    WEBSOCKET_LIMITS; // HACK -- Ordpool: websocket limits
     constructor() {
         const configs = this.merge(configFromFile, defaults);
         this.MEMPOOL = configs.MEMPOOL;
@@ -231,6 +235,7 @@ class Config {
         this.STRATUM = configs.STRATUM;
         this.HIDDEN = configs.HIDDEN; // HACK -- Ordpool: hidden inscriptions
         this.ESPLORA_PROXY = configs.ESPLORA_PROXY; // HACK -- Ordpool: Esplora proxy limits
+        this.WEBSOCKET_LIMITS = configs.WEBSOCKET_LIMITS; // HACK -- Ordpool: websocket limits
     }
     merge = (...objects) => {
         // @ts-ignore

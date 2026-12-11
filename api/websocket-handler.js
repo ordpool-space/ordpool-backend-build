@@ -52,6 +52,7 @@ const cpfp_1 = require("./cpfp");
 const stratum_1 = __importDefault(require("./services/stratum"));
 const OrdpoolBlocksRepository_helper_1 = require("../repositories/OrdpoolBlocksRepository.helper");
 const esplora_proxy_limits_1 = require("./_ordpool/esplora-proxy-limits"); // HACK -- Ordpool
+const websocket_connection_limits_1 = require("./_ordpool/websocket-connection-limits"); // HACK -- Ordpool
 // valid 'want' subscriptions
 const wantable = [
     'blocks',
@@ -71,7 +72,10 @@ class WebsocketHandler {
     lastRbfSummary = null;
     mempoolSequence = 0;
     accelerations = {};
-    MAX_BUFFERED_AMOUNT = 10_000_000;
+    // HACK -- Ordpool: from config WEBSOCKET_LIMITS (1 MB by default); upstream: 10_000_000
+    MAX_BUFFERED_AMOUNT = config_1.default.WEBSOCKET_LIMITS.MAX_BUFFERED_BYTES;
+    // HACK -- Ordpool: global and per-client connection limits (websocket-connection-limits.ts).
+    connectionLimiter = new websocket_connection_limits_1.WebsocketConnectionLimiter(config_1.default.WEBSOCKET_LIMITS.MAX_CONNECTIONS, config_1.default.WEBSOCKET_LIMITS.MAX_PER_CLIENT);
     MAX_MESSAGE_SIZE = 50_000;
     MAX_TRACKED_TXS = 100;
     MSG_RATE_LIMIT = 100;
@@ -150,6 +154,15 @@ class WebsocketHandler {
                 client['remoteAddress'] = req.headers['x-forwarded-for'] || req.socket?.remoteAddress || 'unknown';
                 // HACK -- Ordpool: the visitor for the shared Esplora limiter (esplora-proxy-limits.ts).
                 client['esploraClient'] = (0, esplora_proxy_limits_1.clientKey)(req.headers['cf-connecting-ip'], req.socket?.remoteAddress);
+                // HACK -- Ordpool: over the global limit or the client's share, the
+                // connection is closed at once with 1013 and gets no listeners.
+                const releaseConnection = this.connectionLimiter.admit(client['esploraClient']);
+                if (!releaseConnection) {
+                    this.numDisconnected++;
+                    client.close(websocket_connection_limits_1.WEBSOCKET_TRY_AGAIN_LATER, 'too many connections');
+                    return;
+                }
+                client.on('close', releaseConnection);
                 client['msgTimestamps'] = [];
                 client.on('error', (e) => {
                     logger_1.default.info(`websocket client error from ${client['remoteAddress']}: ` + (e instanceof Error ? e.message : e));
@@ -1479,7 +1492,7 @@ class WebsocketHandler {
             const trackAddressesTrackedAvg = numAddressesSubs > 0 ? trackAddressesTrackedTotal / numAddressesSubs : 0;
             const trackTxsUpdatesAvg = numTxsSubs > 0 ? trackTxsUpdatesTotal / numTxsSubs : 0;
             const trackAddressesUpdatesAvg = numAddressesSubs > 0 ? trackAddressesUpdatesTotal / numAddressesSubs : 0;
-            logger_1.default.debug(`${count} websocket clients | ${this.numConnected} connected | ${this.numDisconnected} disconnected | (${diff >= 0 ? '+' : ''}${diff}) | tracked txs: total=${trackedTxsTotal}, avg=${trackedTxsAvg.toFixed(2)}, max=${trackedTxsMax} | tracked addresses: total=${trackedAddressesTotal}, avg=${trackedAddressesAvg.toFixed(2)}, max=${trackedAddressesMax} | ws-subscriptions: tx=${numTxSubs},txs=${numTxsSubs},address=${numAddressSubs},addresses=${numAddressesSubs},txs-tracked-avg=${trackTxsTrackedAvg.toFixed(2)},txs-tracked-max=${trackTxsTrackedMax},addresses-tracked-avg=${trackAddressesTrackedAvg.toFixed(2)},addresses-tracked-max=${trackAddressesTrackedMax},txs-updates-avg=${trackTxsUpdatesAvg.toFixed(2)},txs-updates-max=${trackTxsUpdatesMax},addresses-updates-avg=${trackAddressesUpdatesAvg.toFixed(2)},addresses-updates-max=${trackAddressesUpdatesMax}`);
+            logger_1.default.debug(`${count} websocket clients | ${this.numConnected} connected | ${this.numDisconnected} disconnected | (${diff >= 0 ? '+' : ''}${diff}) | tracked txs: total=${trackedTxsTotal}, avg=${trackedTxsAvg.toFixed(2)}, max=${trackedTxsMax} | tracked addresses: total=${trackedAddressesTotal}, avg=${trackedAddressesAvg.toFixed(2)}, max=${trackedAddressesMax} | ws-subscriptions: tx=${numTxSubs},txs=${numTxsSubs},address=${numAddressSubs},addresses=${numAddressesSubs},txs-tracked-avg=${trackTxsTrackedAvg.toFixed(2)},txs-tracked-max=${trackTxsTrackedMax},addresses-tracked-avg=${trackAddressesTrackedAvg.toFixed(2)},addresses-tracked-max=${trackAddressesTrackedMax},txs-updates-avg=${trackTxsUpdatesAvg.toFixed(2)},txs-updates-max=${trackTxsUpdatesMax},addresses-updates-avg=${trackAddressesUpdatesAvg.toFixed(2)},addresses-updates-max=${trackAddressesUpdatesMax} | refused (connection limits, HACK -- Ordpool): ${this.connectionLimiter.takeRefused()}`);
             logger_1.default.debug(`websocket subscriptions: track-tx: ${numTxSubs}, track-txs: ${numTxsSubs}, track-address: ${numAddressSubs}, track-addresses: ${numAddressesSubs}, track-mempool-block: ${numProjectedSubs} track-rbf: ${numRbfSubs}`);
             this.numConnected = 0;
             this.numDisconnected = 0;
