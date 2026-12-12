@@ -43,6 +43,11 @@ class AccelerationApi {
     }
     /** @asyncSafe */
     async $fetchAccelerations() {
+        // HACK -- Ordpool: without a configured accelerations source (EXTERNAL_DATA_SERVER.MEMPOOL_API
+        // is empty by default) there is nothing to fetch; the request stays recorded, nothing is sent.
+        if (!config_1.default.MEMPOOL.OFFICIAL && !config_1.default.EXTERNAL_DATA_SERVER.MEMPOOL_API) {
+            return null;
+        }
         try {
             const response = await axios_1.default.get(this.apiPath, { responseType: 'json', timeout: 10000 });
             return response?.data || [];
