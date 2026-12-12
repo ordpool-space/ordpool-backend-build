@@ -171,7 +171,7 @@ const PUBLIC_ESPLORA_ROUTES = [
     ['POST', /^\/tx$/],
     ['POST', /^\/txs\/(test|package)$/],
     ['GET', new RegExp(`^/address/[^/]+(/txs|/txs/summary(/${HEX64})?|/txs/chain(/${HEX64})?|/txs/mempool|/utxo)?$`)],
-    ['GET', new RegExp(`^/scripthash/${HEX64}(/txs|/txs/summary(/${HEX64})?|/txs/chain(/${HEX64})?|/utxo)?$`)],
+    ['GET', new RegExp(`^/scripthash/${HEX64}(/txs|/txs/summary(/${HEX64})?|/txs/chain(/${HEX64})?|/txs/mempool|/utxo)?$`)],
     ['GET', /^\/address-prefix\/[^/]+$/],
     ['GET', new RegExp(`^/block/${HEX64}(/header|/txs/\\d+|/txid/\\d+)?$`)],
     ['GET', /^\/block-height\/\d+$/],

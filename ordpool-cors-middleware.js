@@ -152,7 +152,7 @@ function ordpoolCors(req, res, next) {
             res.setHeader('Access-Control-Allow-Origin', allowOrigin);
             res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
             res.setHeader('Access-Control-Allow-Headers', 'Accept,Authorization,Cache-Control,Content-Type,DNT,If-Modified-Since,Keep-Alive,Origin,User-Agent,X-Requested-With');
-            res.setHeader('Access-Control-Expose-Headers', 'X-Total-Count,X-Mempool-Auth');
+            res.setHeader('Access-Control-Expose-Headers', 'X-Total-Count,X-Mempool-Auth,Retry-After');
         }
         else {
             res.removeHeader('Access-Control-Max-Age');
