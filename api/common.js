@@ -30,6 +30,7 @@ exports.OnlineFeeStatsCalculator = exports.Common = void 0;
 const bitcoinjs = __importStar(require("bitcoinjs-lib"));
 const ordpool_parser_1 = require("ordpool-parser");
 const ordpool_ots_flag_1 = require("./ordpool-ots-flag");
+const ordpool_variable_flags_memo_1 = require("./ordpool-variable-flags-memo"); // HACK -- Ordpool
 const mempool_interfaces_1 = require("../mempool.interfaces");
 const config_1 = __importDefault(require("../config"));
 const net_1 = require("net");
@@ -589,6 +590,11 @@ class Common {
     // bits. Consumers reconstruct with BigInt(tx.flags). See the coexistence
     // regression in __tests__/ordpool-flags-bigint-gotcha.test.ts.
     static async getTransactionFlags(tx, height) {
+        // HACK -- Ordpool: same inputs on the early-return path, same result (ordpool-variable-flags-memo.ts)
+        const memoised = (0, ordpool_variable_flags_memo_1.lookupVariableFlags)(tx);
+        if (memoised !== undefined) {
+            return memoised;
+        }
         let flags = tx.flags ? BigInt(tx.flags) : 0n;
         // Update variable flags (CPFP, RBF)
         flags &= ~mempool_interfaces_1.TransactionFlags.cpfp_child;
@@ -621,7 +627,13 @@ class Common {
         flags |= (0, ordpool_ots_flag_1.getOtsFlag)(tx.txid);
         // Already processed static flags, no need to do it again
         if (tx.flags) {
+            // HACK -- Ordpool: remember the result for these inputs (ordpool-variable-flags-memo.ts)
+            const result = flags.toString();
+            (0, ordpool_variable_flags_memo_1.storeVariableFlags)(tx, result);
+            return result;
+            /* HACK -- Ordpool: returned above, after storing it in the memo
             return flags.toString();
+            */
         }
         // Process static flags
         if (tx.version === 1) {

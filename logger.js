@@ -94,6 +94,13 @@ class Logger {
         this.client.unref();
         this.network = this.getNetwork();
     }
+    // HACK -- Ordpool: lets a caller skip building a message nobody receives
+    // (e.g. a debug line that enumerates the whole mempool on every poll).
+    isEnabled(priority) {
+        const prio = Logger.priorities[priority];
+        return prio <= Logger.priorities[config_1.default.MEMPOOL.STDOUT_LOG_MIN_PRIORITY]
+            || (config_1.default.SYSLOG.ENABLED && prio <= Logger.priorities[config_1.default.SYSLOG.MIN_PRIORITY]);
+    }
     updateNetwork() {
         this.network = this.getNetwork();
     }

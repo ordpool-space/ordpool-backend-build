@@ -663,7 +663,11 @@ class WebsocketHandler {
         }
         this.printLogs();
         const deletedTransactions = recentlyDeletedTransactions.length ? recentlyDeletedTransactions[0] : [];
-        const transactionIds = (mempool_1.default.limitGBT && candidates) ? Object.keys(candidates?.txs || {}) : Object.keys(newMempool);
+        /* HACK -- Ordpool: replaced by the line below
+        const transactionIds = (memPool.limitGBT && candidates) ? Object.keys(candidates?.txs || {}) : Object.keys(newMempool);
+        */
+        // HACK -- Ordpool: the cluster branch never reads the txid list, and Object.keys over the full mempool runs on every poll
+        const transactionIds = config_1.default.MEMPOOL.CLUSTER_MEMPOOL ? [] : ((mempool_1.default.limitGBT && candidates) ? Object.keys(candidates?.txs || {}) : Object.keys(newMempool));
         let added = newTransactions;
         let removed = deletedTransactions;
         if (mempool_1.default.limitGBT) {
