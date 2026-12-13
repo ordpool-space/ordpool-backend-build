@@ -70,6 +70,7 @@ const bitcoin_script_1 = require("../utils/bitcoin-script");
 const database_1 = __importDefault(require("../database"));
 const file_read_1 = require("../utils/file-read");
 const ordpool_parser_flag_version_1 = require("./ordpool-parser-flag-version");
+const loop_yielder_1 = require("./_ordpool/loop-yielder"); // HACK -- Ordpool: chunked loops in the hourly indexer
 // HACK -- Ordpool: min summary version that carries ordpool flags. Older
 // rows fall through to a fresh classify. Tied to ORDPOOL_PARSER_FLAG_GENERATION
 // so one constant bump covers both this cache AND the ordpool_stats migration
@@ -643,7 +644,12 @@ class Blocks {
             const indexedBlocks = (await BlocksRepository_1.default.$getIndexedBlocks()).filter(block => block.height >= lastBlockToIndex);
             const indexedBlockSummariesHashesArray = await BlocksSummariesRepository_1.default.$getIndexedSummariesId();
             const indexedBlockSummariesHashes = {}; // Use a map for faster seek during the indexing loop
+            // HACK -- Ordpool: one entry per stored summary; the loop hands the event loop back between chunks
+            const yielder = new loop_yielder_1.LoopYielder();
             for (const hash of indexedBlockSummariesHashesArray) {
+                if (yielder.due()) {
+                    await yielder.yield();
+                }
                 indexedBlockSummariesHashes[hash] = true;
             }
             // Logging

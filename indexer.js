@@ -17,6 +17,7 @@ const StatisticsReplication_1 = __importDefault(require("./replication/Statistic
 const AccelerationRepository_1 = __importDefault(require("./repositories/AccelerationRepository"));
 const BlocksAuditsRepository_1 = __importDefault(require("./repositories/BlocksAuditsRepository"));
 const BlocksRepository_1 = __importDefault(require("./repositories/BlocksRepository"));
+const loop_stall_monitor_1 = __importDefault(require("./api/_ordpool/loop-stall-monitor")); // HACK -- Ordpool: event-loop stall journal
 class Indexer {
     runIndexer = true;
     indexerRunning = false;
@@ -124,40 +125,43 @@ class Indexer {
             return;
         }
         this.tasksRunning[task] = true;
-        switch (task) {
-            case 'blocksPrices':
-                {
-                    if (!['testnet', 'signet', 'testnet4', 'regtest'].includes(config_1.default.MEMPOOL.NETWORK) && config_1.default.FIAT_PRICE.ENABLED) {
-                        let latestPriceId;
+        // HACK -- Ordpool: the task runs as a named span for the stall journal (loop-stall-monitor.ts)
+        await loop_stall_monitor_1.default.span(`indexer.${task}`, async () => {
+            switch (task) {
+                case 'blocksPrices':
+                    {
+                        if (!['testnet', 'signet', 'testnet4', 'regtest'].includes(config_1.default.MEMPOOL.NETWORK) && config_1.default.FIAT_PRICE.ENABLED) {
+                            let latestPriceId;
+                            try {
+                                latestPriceId = await PricesRepository_1.default.$getLatestPriceId();
+                            }
+                            catch (e) {
+                                logger_1.default.debug('failed to fetch latest price id from db: ' + (e instanceof Error ? e.message : e));
+                            }
+                            if (price_updater_1.default.historyInserted === false || latestPriceId === null) {
+                                logger_1.default.debug(`Blocks prices indexer is waiting for the price updater to complete`, logger_1.default.tags.mining);
+                                this.scheduleSingleTask(task, 10000);
+                            }
+                            else {
+                                logger_1.default.debug(`Blocks prices indexer will run now`, logger_1.default.tags.mining);
+                                await mining_1.default.$indexBlockPrices();
+                            }
+                        }
+                    }
+                    break;
+                case 'coinStatsIndex':
+                    {
+                        logger_1.default.debug(`Indexing coinStatsIndex now`);
                         try {
-                            latestPriceId = await PricesRepository_1.default.$getLatestPriceId();
+                            await mining_1.default.$indexCoinStatsIndex();
                         }
                         catch (e) {
-                            logger_1.default.debug('failed to fetch latest price id from db: ' + (e instanceof Error ? e.message : e));
-                        }
-                        if (price_updater_1.default.historyInserted === false || latestPriceId === null) {
-                            logger_1.default.debug(`Blocks prices indexer is waiting for the price updater to complete`, logger_1.default.tags.mining);
-                            this.scheduleSingleTask(task, 10000);
-                        }
-                        else {
-                            logger_1.default.debug(`Blocks prices indexer will run now`, logger_1.default.tags.mining);
-                            await mining_1.default.$indexBlockPrices();
+                            logger_1.default.debug(`failed to index coinstatsindex: ` + (e instanceof Error ? e.message : e));
                         }
                     }
-                }
-                break;
-            case 'coinStatsIndex':
-                {
-                    logger_1.default.debug(`Indexing coinStatsIndex now`);
-                    try {
-                        await mining_1.default.$indexCoinStatsIndex();
-                    }
-                    catch (e) {
-                        logger_1.default.debug(`failed to index coinstatsindex: ` + (e instanceof Error ? e.message : e));
-                    }
-                }
-                break;
-        }
+                    break;
+            }
+        });
         this.tasksRunning[task] = false;
     }
     /** @asyncSafe */
@@ -173,9 +177,12 @@ class Indexer {
         let nextRunDelay = runEvery;
         let runSuccessful = false;
         try {
+            // HACK -- Ordpool: every step below runs as a named span for the stall journal (loop-stall-monitor.ts);
+            // upstream awaits the same calls without `step`.
+            const step = (label, fn) => loop_stall_monitor_1.default.span(`indexer.${label}`, fn);
             if (config_1.default.FIAT_PRICE.ENABLED) {
                 try {
-                    await price_updater_1.default.$run();
+                    await step('priceUpdater.$run', () => price_updater_1.default.$run());
                 }
                 catch (e) {
                     logger_1.default.err(`Running priceUpdater failed. Reason: ` + (e instanceof Error ? e.message : e));
@@ -189,8 +196,8 @@ class Indexer {
                 return;
             }
             logger_1.default.debug(`Running mining indexer`);
-            await this.checkAvailableCoreIndexes();
-            const chainValid = await blocks_1.default.$generateBlockDatabase();
+            await step('checkAvailableCoreIndexes', () => this.checkAvailableCoreIndexes());
+            const chainValid = await step('blocks.$generateBlockDatabase', () => blocks_1.default.$generateBlockDatabase());
             if (chainValid === false) {
                 // Chain of block hash was invalid, so we need to reindex. Stop here and continue at the next iteration
                 logger_1.default.warn(`The chain of block hash is invalid, re-indexing invalid data in 10 seconds.`, logger_1.default.tags.mining);
@@ -198,21 +205,21 @@ class Indexer {
                 return;
             }
             void this.runSingleTask('blocksPrices');
-            await blocks_1.default.$indexCoinbaseAddresses();
-            await mining_1.default.$indexDifficultyAdjustments();
-            await mining_1.default.$generateNetworkHashrateHistory();
-            await mining_1.default.$generatePoolHashrateHistory();
-            await blocks_1.default.$generateBlocksSummariesDatabase();
-            await blocks_1.default.$generateCPFPDatabase();
-            await blocks_1.default.$generateAuditStats();
-            await blocks_1.default.$indexBlocksFirstSeen();
-            await AuditReplication_1.default.$sync();
-            await StatisticsReplication_1.default.$sync();
-            await AccelerationRepository_1.default.$indexPastAccelerations();
-            await BlocksAuditsRepository_1.default.$migrateAuditsV0toV1();
-            await BlocksRepository_1.default.$migrateBlocks();
+            await step('blocks.$indexCoinbaseAddresses', () => blocks_1.default.$indexCoinbaseAddresses());
+            await step('mining.$indexDifficultyAdjustments', () => mining_1.default.$indexDifficultyAdjustments());
+            await step('mining.$generateNetworkHashrateHistory', () => mining_1.default.$generateNetworkHashrateHistory());
+            await step('mining.$generatePoolHashrateHistory', () => mining_1.default.$generatePoolHashrateHistory());
+            await step('blocks.$generateBlocksSummariesDatabase', () => blocks_1.default.$generateBlocksSummariesDatabase());
+            await step('blocks.$generateCPFPDatabase', () => blocks_1.default.$generateCPFPDatabase());
+            await step('blocks.$generateAuditStats', () => blocks_1.default.$generateAuditStats());
+            await step('blocks.$indexBlocksFirstSeen', () => blocks_1.default.$indexBlocksFirstSeen());
+            await step('auditReplicator.$sync', () => AuditReplication_1.default.$sync());
+            await step('statisticsReplicator.$sync', () => StatisticsReplication_1.default.$sync());
+            await step('AccelerationRepository.$indexPastAccelerations', () => AccelerationRepository_1.default.$indexPastAccelerations());
+            await step('BlocksAuditsRepository.$migrateAuditsV0toV1', () => BlocksAuditsRepository_1.default.$migrateAuditsV0toV1());
+            await step('BlocksRepository.$migrateBlocks', () => BlocksRepository_1.default.$migrateBlocks());
             // do not wait for classify blocks to finish
-            void blocks_1.default.$classifyBlocks();
+            void step('blocks.$classifyBlocks', () => blocks_1.default.$classifyBlocks());
             runSuccessful = true;
         }
         catch (e) {

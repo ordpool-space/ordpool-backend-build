@@ -12,6 +12,7 @@ const common_1 = require("../common");
 const loading_indicators_1 = __importDefault(require("../loading-indicators"));
 const DifficultyAdjustmentsRepository_1 = __importDefault(require("../../repositories/DifficultyAdjustmentsRepository"));
 const single_flight_cache_1 = require("../_ordpool/single-flight-cache");
+const loop_yielder_1 = require("../_ordpool/loop-yielder"); // HACK -- Ordpool: chunked loops in the hourly indexer
 const config_1 = __importDefault(require("../../config"));
 const BlocksAuditsRepository_1 = __importDefault(require("../../repositories/BlocksAuditsRepository"));
 const PricesRepository_1 = __importDefault(require("../../repositories/PricesRepository"));
@@ -413,7 +414,12 @@ class Mining {
         currentDifficulty = oldestConsecutiveBlock.difficulty;
         let totalBlockChecked = 0;
         let timer = new Date().getTime() / 1000;
+        // HACK -- Ordpool: this loop runs over every indexed block; it hands the event loop back between chunks
+        const yielder = new loop_yielder_1.LoopYielder();
         for (const block of blocks) {
+            if (yielder.due()) {
+                await yielder.yield();
+            }
             // skip until the first block after the oldest consecutive block
             if (block.height <= oldestConsecutiveBlock.height) {
                 continue;
@@ -466,7 +472,12 @@ class Mining {
             const prices = await PricesRepository_1.default.$getPricesTimesAndId();
             const blocksWithoutPrices = await BlocksRepository_1.default.$getBlocksWithoutPrice();
             const blocksPrices = [];
+            // HACK -- Ordpool: each block scans the price list; the loop hands the event loop back between chunks
+            const yielder = new loop_yielder_1.LoopYielder();
             for (const block of blocksWithoutPrices) {
+                if (yielder.due()) {
+                    await yielder.yield();
+                }
                 // Quick optimisation, out mtgox feed only goes back to 2010-07-19 02:00:00, so skip the first 68951 blocks
                 if (['mainnet', 'testnet'].includes(config_1.default.MEMPOOL.NETWORK) && block.height < 68951) {
                     blocksPrices.push({
