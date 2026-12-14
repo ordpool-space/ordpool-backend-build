@@ -404,17 +404,45 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                 }
             }
         });
+        // The deadline is an idle timeout: it runs from the upstream request and
+        // starts again with every sign of life on that exchange (the upstream's
+        // headers, each body chunk either way), so a slow but streaming answer is
+        // never cut. It runs on the global timers, which tests drive with fake time.
+        const rearmUpstreamDeadline = new Map();
         const watch = (r) => {
             upstreamReqs.push(r);
-            r.setTimeout(upstreamTimeoutMs, () => {
-                timedOut = true;
-                r.destroy(new Error(`upstream timeout after ${upstreamTimeoutMs} ms`));
-                if (!res.headersSent) {
-                    res.status(504).type('text/plain').send('upstream timeout');
+            let timer = null;
+            const disarm = () => {
+                if (timer) {
+                    clearTimeout(timer);
                 }
-                else {
-                    res.destroy();
-                }
+                timer = null;
+            };
+            const arm = () => {
+                disarm();
+                timer = setTimeout(() => {
+                    timer = null;
+                    timedOut = true;
+                    r.destroy(new Error(`upstream timeout after ${upstreamTimeoutMs} ms`));
+                    if (!res.headersSent) {
+                        res.status(504).type('text/plain').send('upstream timeout');
+                    }
+                    else {
+                        res.destroy();
+                    }
+                }, upstreamTimeoutMs);
+            };
+            arm();
+            rearmUpstreamDeadline.set(r, arm);
+            r.on('response', (upstreamRes) => {
+                arm();
+                upstreamRes.on('data', arm);
+                upstreamRes.on('end', disarm);
+                upstreamRes.on('close', disarm);
+            });
+            r.on('close', () => {
+                disarm();
+                rearmUpstreamDeadline.delete(r);
             });
             return r;
         };
@@ -591,6 +619,7 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                     req.resume();
                     return;
                 }
+                rearmUpstreamDeadline.get(proxyReq)?.();
                 if (!proxyReq.write(chunk)) {
                     req.pause();
                     proxyReq.once('drain', () => req.resume());
