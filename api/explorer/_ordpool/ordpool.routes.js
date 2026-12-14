@@ -26,7 +26,6 @@ const ordpool_statistics_interface_1 = require("./ordpool-statistics-interface")
 const ordpool_statistics_api_1 = __importDefault(require("./ordpool-statistics.api"));
 const esplora_proxy_limits_1 = require("../../_ordpool/esplora-proxy-limits");
 const ordpool_statistics_snapshots_1 = __importDefault(require("./ordpool-statistics-snapshots"));
-const ordpool_unavailable_probe_1 = require("./ordpool-unavailable-probe");
 const ots_calendars_config_1 = require("./ots-calendars-config");
 /**
  * Answers 500 without telling the client why: the cause (often a database
@@ -50,7 +49,6 @@ class GeneralOrdpoolRoutes {
         app
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'ordpool/statistics/:type/:interval/:aggregation', this.$getOrdpoolStatistics)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'health/indexer-progress', this.$getIndexerProgress)
-            .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'ordpool/probe/unavailable', ordpool_unavailable_probe_1.probeUnavailable)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'ordpool/ots/calendars', this.$getOtsCalendars)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'ordpool/ots/recent', this.$getOtsRecent)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'ordpool/ots/tx/:txid', this.$getOtsTx)

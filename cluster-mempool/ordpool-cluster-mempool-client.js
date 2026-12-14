@@ -59,6 +59,11 @@ class OrdpoolClusterMempoolClient {
      * rebuilds the worker from the mempool.
      */
     static maxOldGenerationSizeMb = 1024;
+    /**
+     * Seed of the linearization's tie-breaks, sent with every build (tests only, to compare the
+     * worker with an in-thread ClusterMempool seeded alike). null: Math.random, as in production.
+     */
+    static linearizeSeed = null;
     static workerLimitMb = new WeakMap();
     /** Serialises requests on the shared worker: one request in flight at a time. */
     static queue = Promise.resolve();
@@ -179,7 +184,8 @@ class OrdpoolClusterMempoolClient {
         }
         const worker = OrdpoolClusterMempoolClient.getWorker();
         OrdpoolClusterMempoolClient.owner = this;
-        const result = await this.request({ type: 'build', txs, accelerations: this.feeDeltas(this.accelerations), blocksAmount: this.blocksAmount });
+        const seed = OrdpoolClusterMempoolClient.linearizeSeed;
+        const result = await this.request({ type: 'build', txs, accelerations: this.feeDeltas(this.accelerations), blocksAmount: this.blocksAmount, ...(seed === null ? {} : { seed }) });
         this.broken = false;
         this.builtOn = worker;
         this.applyResult(result);

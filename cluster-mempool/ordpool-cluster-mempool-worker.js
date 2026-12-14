@@ -20,6 +20,7 @@ exports.handleRequest = void 0;
  */
 const worker_threads_1 = require("worker_threads");
 const cluster_mempool_1 = require("./cluster-mempool");
+const linearize_1 = require("./linearize");
 function toMempoolTx(tx) {
     return {
         txid: tx.txid,
@@ -102,6 +103,9 @@ function handleRequest(params) {
     writes = [];
     writtenClusters = new Set();
     if (params.type === 'build') {
+        // a seed (tests only) makes the linearization's tie-breaks the same sequence as in the
+        // main thread; without one they draw from Math.random
+        (0, linearize_1.setLinearizeRandom)(typeof params.seed === 'number' ? (0, linearize_1.seededRandom)(params.seed) : Math.random);
         mempool = {};
         mirrorTxCount = 0;
         idxOf.clear();
