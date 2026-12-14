@@ -304,8 +304,15 @@ class OrdpoolClusterMempoolClient {
             OrdpoolClusterMempoolClient.workerLimitMb.set(worker, maxOldGenerationSizeMb);
             worker.once('online', () => logger_1.default.info(`cluster mempool worker started (maxOldGenerationSizeMb ${maxOldGenerationSizeMb})`));
             worker.unref();
-            worker.once('error', () => { OrdpoolClusterMempoolClient.worker = null; });
-            worker.once('exit', () => { OrdpoolClusterMempoolClient.worker = null; });
+            // A failed worker reports 'error' and later 'exit', and by then a replacement may already
+            // be serving requests: only the worker that failed is dropped.
+            const drop = () => {
+                if (OrdpoolClusterMempoolClient.worker === worker) {
+                    OrdpoolClusterMempoolClient.worker = null;
+                }
+            };
+            worker.once('error', drop);
+            worker.once('exit', drop);
             OrdpoolClusterMempoolClient.worker = worker;
         }
         return OrdpoolClusterMempoolClient.worker;
