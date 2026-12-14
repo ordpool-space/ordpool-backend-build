@@ -183,22 +183,24 @@ function isPublicEsploraRoute(method, reqPath) {
 }
 exports.isPublicEsploraRoute = isPublicEsploraRoute;
 // The query parameters our apps send: `after_txid` (history paging), `txids`
-// (/txs/outspends), `maxfeerate` (/txs/test), `limit` and `order` (rbitcoin's
-// paged address history). Everything else is dropped, so a visitor cannot set
-// the server's own knobs (`max_txs`, rbitcoin's `asof`).
-const PUBLIC_QUERY_KEYS = new Set(['after_txid', 'txids', 'maxfeerate', 'limit', 'order']);
+// (/txs/outspends), `maxfeerate` (/txs/test), `limit`, `order` and `offset`
+// (rbitcoin's paged address history). Everything else is dropped, so a visitor
+// cannot set the server's own knobs (`max_txs`, rbitcoin's `asof`).
+const PUBLIC_QUERY_KEYS = new Set(['after_txid', 'txids', 'maxfeerate', 'limit', 'order', 'offset']);
 // Keys whose value has a fixed shape. A key that occurs more than once or
 // whose value is outside its shape is dropped, so the server only ever sees
-// one well-formed value. rbitcoin checks the range of `limit` itself (1 to
-// 1000, 1 to 5000 on /txs/summary, 400 outside); four digits cover the
-// largest maximum.
+// one well-formed value. rbitcoin checks the ranges itself (400 outside):
+// `limit` 1 to 1000, 1 to 5000 on /txs/summary, four digits cover the largest
+// maximum; `offset` 0 to a maximum derived from its scripthash cap, nine
+// digits cover it.
 const QUERY_VALUE_SHAPES = new Map([
     ['limit', /^[0-9]{1,4}$/],
     ['order', /^(asc|desc)$/],
+    ['offset', /^[0-9]{1,9}$/],
 ]);
 /** The 501 body for a paged history request while electrs is the upstream. */
 exports.PAGING_NEEDS_RBITCOIN = 'paging needs the rbitcoin upstream';
-/** Whether the public form of `url` carries a parameter only rbitcoin understands (`limit`, `order`). */
+/** Whether the public form of `url` carries a parameter only rbitcoin understands (`limit`, `order`, `offset`). */
 function hasRbitcoinOnlyQuery(url) {
     const q = url.indexOf('?');
     if (q === -1) {
@@ -361,9 +363,9 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
             res.status(404).end();
             return;
         }
-        // HACK -- Ordpool: `limit` and `order` are rbitcoin's. Without a socket the
-        // upstream is electrs, which ignores both and would answer another page in
-        // another order with 200, so such a request is refused here.
+        // HACK -- Ordpool: `limit`, `order` and `offset` are rbitcoin's. Without a
+        // socket the upstream is electrs, which ignores them and would answer
+        // another page in another order with 200, so such a request is refused here.
         if (socketPath === null && hasRbitcoinOnlyQuery(req.url)) {
             res.status(501).type('text/plain').send(exports.PAGING_NEEDS_RBITCOIN);
             return;
