@@ -45,6 +45,7 @@ const mempool_2 = __importDefault(require("./api/mempool"));
 const elements_parser_1 = __importDefault(require("./api/liquid/elements-parser"));
 const database_migration_1 = __importDefault(require("./api/database-migration"));
 const electrs_proxy_middleware_1 = require("./electrs-proxy-middleware");
+const rbitcoin_readiness_1 = require("./api/_ordpool/rbitcoin-readiness");
 const ordpool_cache_policy_middleware_1 = require("./ordpool-cache-policy-middleware");
 const ordpool_cors_middleware_1 = require("./ordpool-cors-middleware");
 const recursion_proxy_middleware_1 = require("./recursion-proxy-middleware");
@@ -155,6 +156,8 @@ class Server {
         if (config_1.default.MEMPOOL.BACKEND === 'esplora') {
             bitcoin_api_factory_1.default.startHealthChecks();
         }
+        // HACK -- Ordpool: poll rbitcoin's /readyz when it is the Esplora upstream (rbitcoin-readiness.ts)
+        (0, rbitcoin_readiness_1.esploraReadiness)()?.start();
         if (config_1.default.DATABASE.ENABLED) {
             database_1.default.getPidLock();
             await database_1.default.checkDbConnection();

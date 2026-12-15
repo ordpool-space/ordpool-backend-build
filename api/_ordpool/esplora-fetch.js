@@ -29,6 +29,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.esploraFetch = exports.makeEsploraFetch = exports.esploraTarget = void 0;
 const http = __importStar(require("http"));
 const config_1 = __importDefault(require("../../config"));
+const rbitcoin_readiness_1 = require("./rbitcoin-readiness");
 function esploraTarget() {
     return {
         baseUrl: (config_1.default.ESPLORA.REST_API_URL || 'http://127.0.0.1:3000').replace(/\/+$/, ''),
@@ -48,14 +49,19 @@ function toHeaderRecord(headers) {
  * caller that fetches both can use this one function for both.
  *
  * Over the socket the request path is the part of the URL after the base URL,
- * as electrs and rbitcoin route it. The abort signal is honoured.
+ * as electrs and rbitcoin route it. The abort signal is honoured. While the
+ * socket server is not ready (`rbitcoin-readiness.ts`) such a request rejects
+ * with `EsploraNotReadyError` and is not sent.
  */
-function makeEsploraFetch(target, globalFetch = fetch) {
+function makeEsploraFetch(target, globalFetch = fetch, isReady = rbitcoin_readiness_1.esploraIsReady) {
     const { baseUrl, socketPath } = target;
     return (input, init) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
         if (!socketPath || !(url === baseUrl || url.startsWith(baseUrl + '/'))) {
             return globalFetch(input, init);
+        }
+        if (!isReady()) {
+            return Promise.reject(new rbitcoin_readiness_1.EsploraNotReadyError());
         }
         const path = url.slice(baseUrl.length) || '/';
         return new Promise((resolve, reject) => {

@@ -8,6 +8,7 @@ const async_hooks_1 = require("async_hooks");
 const net_1 = require("net");
 const config_1 = __importDefault(require("../../config"));
 const logger_1 = __importDefault(require("../../logger"));
+const rbitcoin_readiness_1 = require("./rbitcoin-readiness");
 exports.ESPLORA_ROUTE_CLASSES = ['address', 'tx', 'block', 'broadcast'];
 /** The limits from config `ESPLORA_PROXY`. */
 function esploraProxyLimitsFromConfig() {
@@ -101,6 +102,7 @@ class ClassState {
 /** Counts in-flight upstream requests per class and client, and queues the rest. */
 class EsploraProxyLimiter {
     state;
+    gated = 0;
     constructor(limits) {
         this.state = {
             address: new ClassState(limits.address),
@@ -198,7 +200,9 @@ class EsploraProxyLimiter {
     active(cls) { return this.state[cls].active; }
     /** Requests of `cls` waiting now. */
     waiting(cls) { return this.state[cls].queue.length; }
-    /** One line per period: per class in flight, waiting, granted, refused and wait times since the last line. Resets the period counters. */
+    /** A request refused before taking a slot because the upstream is not ready (rbitcoin-readiness.ts). */
+    noteGated() { this.gated++; }
+    /** One line per period: per class in flight, waiting, granted, refused and wait times, and the requests refused as not ready, since the last line. Resets the period counters. */
     statsLine() {
         const parts = exports.ESPLORA_ROUTE_CLASSES.map((cls) => {
             const s = this.state[cls];
@@ -208,7 +212,9 @@ class EsploraProxyLimiter {
             return `${cls} active=${s.active} waiting=${s.queue.length} granted=${st.granted} refused=${st.rejectedQueueFull + st.rejectedWait}`
                 + ` (queue full ${st.rejectedQueueFull}, wait ${st.rejectedWait}) wait avg=${avg}ms max=${st.waitMaxMs}ms`;
         });
-        return `Esplora proxy: ${parts.join('; ')}`;
+        const gated = this.gated;
+        this.gated = 0;
+        return `Esplora proxy: ${parts.join('; ')}; not ready gated=${gated}`;
     }
 }
 exports.EsploraProxyLimiter = EsploraProxyLimiter;
@@ -273,6 +279,11 @@ exports.withEsploraSlot = withEsploraSlot;
 function esploraVisitorSlot(cls, limiter, retryAfterS) {
     return (req, res, next) => {
         const l = limiter ?? sharedEsploraLimiter();
+        if (!(0, rbitcoin_readiness_1.esploraIsReady)()) {
+            l.noteGated();
+            (0, rbitcoin_readiness_1.sendNotReady)(res);
+            return;
+        }
         const ticket = l.acquire(cls, clientKey(req.headers['cf-connecting-ip'], req.socket?.remoteAddress));
         let release = null;
         res.on('close', () => { if (release) {

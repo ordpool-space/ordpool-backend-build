@@ -34,6 +34,7 @@ const ordpool_ots_flag_1 = require("./api/ordpool-ots-flag");
 const config_1 = __importDefault(require("./config"));
 const ordpool_broadcast_log_1 = require("./api/_ordpool/ordpool-broadcast-log");
 const esplora_fetch_1 = require("./api/_ordpool/esplora-fetch");
+const rbitcoin_readiness_1 = require("./api/_ordpool/rbitcoin-readiness");
 const esplora_proxy_limits_1 = require("./api/_ordpool/esplora-proxy-limits");
 // HACK --- Ordpool: cheap nginx replacement.
 // Mempool's upstream production runs nginx in front of backend + electrs to path-route
@@ -318,8 +319,13 @@ exports.upstreamHeaders = upstreamHeaders;
  * refuses with rbitcoin's `--max-sh-creates` 503. It defaults to
  * `ESPLORA.SH_CREATES_FALLBACK_URL`; empty means no fallback, and the 503
  * reaches the client.
+ *
+ * `readiness`: the socket server's readiness gate (`rbitcoin-readiness.ts`).
+ * While it is closed every public route answers 503 "upstream not ready"
+ * without asking the upstream. Without a socket there is no gate.
  */
-function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLogObserver(electrsBaseUrl || 'http://127.0.0.1:3000'), socketPath = (0, esplora_fetch_1.esploraTarget)().socketPath, limits = (0, esplora_proxy_limits_1.esploraProxyLimitsFromConfig)(), limiter = (0, esplora_proxy_limits_1.sharedEsploraLimiter)(), shCreatesFallbackUrl = config_1.default.ESPLORA?.SH_CREATES_FALLBACK_URL || '') {
+function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLogObserver(electrsBaseUrl || 'http://127.0.0.1:3000'), socketPath = (0, esplora_fetch_1.esploraTarget)().socketPath, limits = (0, esplora_proxy_limits_1.esploraProxyLimitsFromConfig)(), limiter = (0, esplora_proxy_limits_1.sharedEsploraLimiter)(), shCreatesFallbackUrl = config_1.default.ESPLORA?.SH_CREATES_FALLBACK_URL || '', readiness = socketPath ? (0, rbitcoin_readiness_1.esploraReadiness)() : null) {
+    const gate = socketPath ? readiness : null;
     const upstreamTimeoutMs = limits.upstreamTimeoutMs;
     const fallbackHost = shCreatesFallbackUrl ? new URL(shCreatesFallbackUrl) : null;
     const fallbackUpstream = fallbackHost
@@ -368,6 +374,13 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
         // another page in another order with 200, so such a request is refused here.
         if (socketPath === null && hasRbitcoinOnlyQuery(req.url)) {
             res.status(501).type('text/plain').send(exports.PAGING_NEEDS_RBITCOIN);
+            return;
+        }
+        // HACK -- Ordpool: rbitcoin answers incompletely before its /readyz is ok,
+        // so nothing is asked of it until then (rbitcoin-readiness.ts).
+        if (gate && !gate.isReady()) {
+            limiter.noteGated();
+            (0, rbitcoin_readiness_1.sendNotReady)(res);
             return;
         }
         const declaredLength = Number(req.headers['content-length']);

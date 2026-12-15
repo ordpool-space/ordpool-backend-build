@@ -56,7 +56,8 @@ const defaults = {
         'FALLBACK_TIMEOUT': 5000,
         'FALLBACK': [],
         'MAX_BEHIND_TIP': 2,
-        'SH_CREATES_FALLBACK_URL': '', // HACK -- Ordpool: off unless set
+        'SH_CREATES_FALLBACK_URL': '',
+        'READYZ_URL': '', // HACK -- Ordpool: rbitcoin's default health listener
     },
     'ELECTRUM': {
         'HOST': '127.0.0.1',

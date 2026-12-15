@@ -9,6 +9,7 @@ const os_1 = __importDefault(require("os"));
 const config_1 = __importDefault(require("../config"));
 const bitcoin_client_1 = __importDefault(require("./bitcoin/bitcoin-client"));
 const logger_1 = __importDefault(require("../logger"));
+const rbitcoin_readiness_1 = require("./_ordpool/rbitcoin-readiness");
 class BackendInfo {
     backendInfo;
     timer;
@@ -56,7 +57,8 @@ class BackendInfo {
         }
     }
     getBackendInfo() {
-        return this.backendInfo;
+        // HACK -- Ordpool: upstream returns this.backendInfo as is
+        return { ...this.backendInfo, esploraReady: (0, rbitcoin_readiness_1.esploraIsReady)() };
     }
     getShortCommitHash() {
         return this.backendInfo.gitCommit.slice(0, 7);

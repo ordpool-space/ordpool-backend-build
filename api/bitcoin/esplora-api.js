@@ -29,6 +29,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const config_1 = __importDefault(require("../../config"));
 const axios_1 = __importStar(require("axios"));
 const sh_creates_fallback_1 = require("../_ordpool/sh-creates-fallback");
+const rbitcoin_readiness_1 = require("../_ordpool/rbitcoin-readiness");
 const http_1 = __importDefault(require("http"));
 const https_1 = __importDefault(require("https"));
 const logger_1 = __importDefault(require("../../logger"));
@@ -389,6 +390,9 @@ class FailoverRouter {
         let axiosConfig;
         let url;
         if (host.socket) {
+            // HACK -- Ordpool: nothing is asked of rbitcoin before its /readyz is ok
+            // (rbitcoin-readiness.ts); the caller gets EsploraNotReadyError and retries.
+            (0, rbitcoin_readiness_1.assertEsploraReady)();
             axiosConfig = { socketPath: host.host, timeout: config_1.default.ESPLORA.REQUEST_TIMEOUT, responseType };
             url = 'http://api' + path;
         }
