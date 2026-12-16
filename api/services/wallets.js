@@ -6,6 +6,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const config_1 = __importDefault(require("../../config"));
 const logger_1 = __importDefault(require("../../logger"));
 const bitcoin_api_factory_1 = __importDefault(require("../bitcoin/bitcoin-api-factory"));
+const esplora_api_1 = require("../bitcoin/esplora-api"); // HACK -- Ordpool
 const axios_1 = __importDefault(require("axios"));
 const fs_1 = require("fs");
 const POLL_FREQUENCY = 5 * 60 * 1000; // 5 minutes
@@ -198,7 +199,8 @@ class WalletApi {
         const refreshTransactions = !wallet.addresses[address.address] || (Date.now() - wallet.addresses[address.address].lastSync) > 60 * 60 * 1000;
         if (refreshTransactions) {
             try {
-                const summary = await bitcoin_api_factory_1.default.$getAddressTransactionSummary(address.address);
+                // HACK -- Ordpool: the full summary, as electrs answers it without `limit`
+                const summary = await bitcoin_api_factory_1.default.$getAddressTransactionSummary(address.address, esplora_api_1.ADDRESS_SUMMARY_MAX_LIMIT);
                 const addressInfo = await bitcoin_api_factory_1.default.$getAddress(address.address);
                 const walletAddress = {
                     address: address.address,

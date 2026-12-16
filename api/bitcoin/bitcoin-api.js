@@ -243,7 +243,7 @@ class BitcoinApi {
         const txids = await this.$getTxIdsForBlock(blockhash);
         return this.$getRawTransaction(txids[0]);
     }
-    async $getAddressTransactionSummary(address) {
+    async $getAddressTransactionSummary(address, limit) {
         throw new Error('Method getAddressTransactionSummary not supported by the Bitcoin RPC API.');
     }
     $getEstimatedHashrate(blockHeight) {

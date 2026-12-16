@@ -26,6 +26,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.ADDRESS_SUMMARY_MAX_LIMIT = void 0;
 const config_1 = __importDefault(require("../../config"));
 const axios_1 = __importStar(require("axios"));
 const sh_creates_fallback_1 = require("../_ordpool/sh-creates-fallback");
@@ -36,6 +37,10 @@ const logger_1 = __importDefault(require("../../logger"));
 const common_1 = require("../common");
 const os_1 = __importDefault(require("os"));
 const bitcoin_api_factory_1 = require("./bitcoin-api-factory");
+// HACK -- Ordpool: largest `limit` of /address/:a/txs/summary, rbitcoin's
+// HISTORY_SUMMARY_MAX_LIMIT (crates/rbitcoin-esplora/src/handlers.rs, 400 above
+// it), which is mempool/electrs' summary length (--rest-default-max-address-summary-txs 5000).
+exports.ADDRESS_SUMMARY_MAX_LIMIT = 5000;
 class FailoverRouter {
     activeHost;
     fallbackHost;
@@ -583,8 +588,12 @@ class ElectrsApi {
         const txid = await this.failoverRouter.$get(`/block/${blockhash}/txid/0`);
         return this.failoverRouter.$get('/tx/' + txid);
     }
-    async $getAddressTransactionSummary(address) {
-        return this.failoverRouter.$get('/address/' + address + '/txs/summary');
+    // HACK -- Ordpool: the caller states the rows it needs; rbitcoin answers 25 without `limit`
+    async $getAddressTransactionSummary(address, limit) {
+        if (!Number.isInteger(limit) || limit < 1 || limit > exports.ADDRESS_SUMMARY_MAX_LIMIT) {
+            throw new RangeError(`summary limit must be an integer from 1 to ${exports.ADDRESS_SUMMARY_MAX_LIMIT}, got ${limit}`);
+        }
+        return this.failoverRouter.$get('/address/' + address + '/txs/summary?limit=' + limit);
     }
     startHealthChecks() {
         this.failoverRouter.startHealthChecks();
