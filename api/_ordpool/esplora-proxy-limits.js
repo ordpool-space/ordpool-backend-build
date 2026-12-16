@@ -26,9 +26,9 @@ function esploraProxyLimitsFromConfig() {
     };
 }
 exports.esploraProxyLimitsFromConfig = esploraProxyLimitsFromConfig;
-/** Largest `limit` the proxy passes on: 100 on /txs and /txs/chain (the paging UI's largest page), 1000 on /txs/summary. */
+/** Largest `limit` the proxy passes on: 100 on /txs and /txs/chain (the paging UI's largest page); 5000 on /txs/summary, rbitcoin's HISTORY_SUMMARY_MAX_LIMIT and electrs' summary length, so the balance chart covers the same history on either upstream. */
 exports.MAX_HISTORY_LIMIT = 100;
-exports.MAX_SUMMARY_LIMIT = 1000;
+exports.MAX_SUMMARY_LIMIT = 5000;
 /** Most txids one `/txs/outspends` may ask for; ordpool.space sends batches of 50 (`transactions-list.component.ts`). */
 exports.MAX_OUTSPENDS_TXIDS = 50;
 /** The route class of a public Esplora request (`reqPath` mount-stripped, no query). */
