@@ -46,6 +46,7 @@ const elements_parser_1 = __importDefault(require("./api/liquid/elements-parser"
 const database_migration_1 = __importDefault(require("./api/database-migration"));
 const electrs_proxy_middleware_1 = require("./electrs-proxy-middleware");
 const rbitcoin_readiness_1 = require("./api/_ordpool/rbitcoin-readiness");
+const main_loop_retry_1 = require("./api/_ordpool/main-loop-retry"); // HACK -- Ordpool
 const ordpool_cache_policy_middleware_1 = require("./ordpool-cache-policy-middleware");
 const ordpool_cors_middleware_1 = require("./ordpool-cors-middleware");
 const recursion_proxy_middleware_1 = require("./recursion-proxy-middleware");
@@ -368,24 +369,38 @@ class Server {
         }
         catch (e) {
             this.backendRetryCount++;
+            /* HACK -- Ordpool: the retry is decided in mainLoopRetry (main-loop-retry.ts), which keeps this behaviour for real errors and logs nothing while the rbitcoin readiness gate is closed
             let loggerMsg = `Exception in runMainUpdateLoop() (count: ${this.backendRetryCount}). Retrying in ${this.currentBackendRetryInterval} sec.`;
             loggerMsg += ` Reason: ${(e instanceof Error ? e.message : e)}.`;
             if (e?.stack) {
-                loggerMsg += ` Stack trace: ${e.stack}`;
+              loggerMsg += ` Stack trace: ${e.stack}`;
             }
             // When we get a first Exception, only `logger.debug` it and retry after 5 seconds
             // From the second Exception, `logger.warn` the Exception and increase the retry delay
             if (this.backendRetryCount >= 5) {
-                logger_1.default.warn(loggerMsg);
-                mempool_2.default.setOutOfSync();
+              logger.warn(loggerMsg);
+              mempool.setOutOfSync();
+            } else {
+              logger.debug(loggerMsg);
             }
-            else {
-                logger_1.default.debug(loggerMsg);
+            */
+            const retry = (0, main_loop_retry_1.mainLoopRetry)(e, this.backendRetryCount, this.currentBackendRetryInterval);
+            if (retry.level === 'warn' && retry.message) {
+                logger_1.default.warn(retry.message);
+            }
+            else if (retry.level === 'debug' && retry.message) {
+                logger_1.default.debug(retry.message);
+            }
+            if (retry.outOfSync) {
+                mempool_2.default.setOutOfSync();
             }
             if (e instanceof axios_1.AxiosError) {
                 logger_1.default.debug(`AxiosError: ${e?.message}`);
             }
+            /* HACK -- Ordpool: the delay comes from mainLoopRetry
             setTimeout(this.runMainUpdateLoop.bind(this), 1000 * this.currentBackendRetryInterval);
+            */
+            setTimeout(this.runMainUpdateLoop.bind(this), retry.delayMs);
         }
         finally {
             disk_cache_1.default.unlock();
