@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.sendNotReady = exports.assertEsploraReady = exports.esploraIsReady = exports.setEsploraReadiness = exports.esploraReadiness = exports.RbitcoinReadiness = exports.EsploraNotReadyError = exports.DEFAULT_READYZ_URL = exports.READYZ_FAILED_POLLS_LIMIT = exports.READYZ_TIMEOUT_MS = exports.READYZ_POLL_MS = exports.NOT_READY_RETRY_AFTER_S = exports.UPSTREAM_NOT_READY = void 0;
+exports.sendNotReady = exports.assertEsploraReady = exports.closeEsploraGateOnSocketGone = exports.esploraIsReady = exports.setEsploraReadiness = exports.esploraReadiness = exports.RbitcoinReadiness = exports.isSocketGone = exports.EsploraNotReadyError = exports.DEFAULT_READYZ_URL = exports.READYZ_FAILED_POLLS_LIMIT = exports.READYZ_TIMEOUT_MS = exports.READYZ_POLL_MS = exports.NOT_READY_RETRY_AFTER_S = exports.UPSTREAM_NOT_READY = void 0;
 const config_1 = __importDefault(require("../../config"));
 const logger_1 = __importDefault(require("../../logger"));
 /**
@@ -20,7 +20,9 @@ const logger_1 = __importDefault(require("../../logger"));
  * `EsploraNotReadyError` and retry on their own schedule.
  *
  * Fail closed: the gate starts not ready, turns ready on the first "ok", and
- * not ready on the first other answer or on two failed polls in a row.
+ * not ready on the first other answer, on two failed polls in a row, or at
+ * once when a request on the socket finds no server listening (a restart of
+ * rbitcoin, `closeOnSocketGone`).
  *
  * electrs has no `/readyz`, so the gate exists only when
  * `ESPLORA.UNIX_SOCKET_PATH` is set (the socket is how the backend reaches
@@ -46,6 +48,18 @@ class EsploraNotReadyError extends Error {
     }
 }
 exports.EsploraNotReadyError = EsploraNotReadyError;
+/**
+ * Socket errors that mean no server listens on the socket: `ENOENT` (the
+ * socket file is gone, as while rbitcoin restarts) and `ECONNREFUSED` (the
+ * file is there and nobody accepts).
+ */
+const SOCKET_GONE_CODES = new Set(['ENOENT', 'ECONNREFUSED']);
+/** Whether `e` (a Node or axios error) is one of `SOCKET_GONE_CODES`. */
+function isSocketGone(e) {
+    const code = e?.code;
+    return typeof code === 'string' && SOCKET_GONE_CODES.has(code);
+}
+exports.isSocketGone = isSocketGone;
 class RbitcoinReadiness {
     url;
     fetchFn;
@@ -91,6 +105,19 @@ class RbitcoinReadiness {
         else {
             this.set(false, body || `readyz answered ${status}`);
         }
+    }
+    /**
+     * A request on the socket failed with `e`. When no server listens there
+     * (`isSocketGone`) the gate closes now, not at the next poll, and opens
+     * again on the next "ok" from `/readyz`. Returns whether it was such a
+     * failure, so the caller answers as for a closed gate.
+     */
+    closeOnSocketGone(e) {
+        if (!isSocketGone(e)) {
+            return false;
+        }
+        this.set(false, `no server on the socket (${e.code})`);
+        return true;
     }
     /** Poll now and then every `READYZ_POLL_MS` after each answer. The timer does not keep the process alive. */
     start() {
@@ -155,6 +182,11 @@ function esploraIsReady() {
     return g === null || g.isReady();
 }
 exports.esploraIsReady = esploraIsReady;
+/** `closeOnSocketGone` on the production gate; false when there is no gate. */
+function closeEsploraGateOnSocketGone(e) {
+    return esploraReadiness()?.closeOnSocketGone(e) ?? false;
+}
+exports.closeEsploraGateOnSocketGone = closeEsploraGateOnSocketGone;
 /** Throw `EsploraNotReadyError` while the gate is closed. */
 function assertEsploraReady() {
     if (!esploraIsReady()) {

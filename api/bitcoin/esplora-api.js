@@ -412,6 +412,12 @@ class FailoverRouter {
             ? this.requestConnection.post(url, data, axiosConfig)
             : this.requestConnection.get(url, axiosConfig)).then((response) => { host.failures = Math.max(0, host.failures - 1); return response.data; })
             .catch((e) => {
+            // HACK -- Ordpool: no server on rbitcoin's socket (a restart) closes the
+            // readiness gate at once; the caller gets EsploraNotReadyError as for a
+            // closed gate, and it counts as no host failure.
+            if (host.socket && (0, rbitcoin_readiness_1.closeEsploraGateOnSocketGone)(e)) {
+                throw new rbitcoin_readiness_1.EsploraNotReadyError();
+            }
             // HACK -- Ordpool: rbitcoin's `--max-sh-creates` refusal is not a host
             // failure. With `ESPLORA.SH_CREATES_FALLBACK_URL` set, that one request
             // goes there over TCP (see `sh-creates-fallback.ts`); without it the

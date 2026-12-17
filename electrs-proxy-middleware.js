@@ -640,6 +640,15 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                 if (bodyTooLarge || timedOut || res.destroyed) {
                     return;
                 }
+                // HACK -- Ordpool: no server on rbitcoin's socket (a restart) closes the
+                // readiness gate at once, and the answer is the closed gate's.
+                if (gate?.closeOnSocketGone(err)) {
+                    if (!res.headersSent) {
+                        limiter.noteGated();
+                        (0, rbitcoin_readiness_1.sendNotReady)(res);
+                    }
+                    return;
+                }
                 logger_1.default.warn(`electrs proxy error for ${req.method} ${req.url}: ${err.message}`);
                 if (!res.headersSent) {
                     res.status(502).send('electrs proxy error');

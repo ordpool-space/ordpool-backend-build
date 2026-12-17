@@ -51,9 +51,10 @@ function toHeaderRecord(headers) {
  * Over the socket the request path is the part of the URL after the base URL,
  * as electrs and rbitcoin route it. The abort signal is honoured. While the
  * socket server is not ready (`rbitcoin-readiness.ts`) such a request rejects
- * with `EsploraNotReadyError` and is not sent.
+ * with `EsploraNotReadyError` and is not sent. A request that finds no server
+ * on the socket closes the gate (`closeOnSocketGone`) and rejects the same way.
  */
-function makeEsploraFetch(target, globalFetch = fetch, isReady = rbitcoin_readiness_1.esploraIsReady) {
+function makeEsploraFetch(target, globalFetch = fetch, isReady = rbitcoin_readiness_1.esploraIsReady, closeOnSocketGone = rbitcoin_readiness_1.closeEsploraGateOnSocketGone) {
     const { baseUrl, socketPath } = target;
     return (input, init) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
@@ -98,7 +99,7 @@ function makeEsploraFetch(target, globalFetch = fetch, isReady = rbitcoin_readin
             const onAbort = () => req.destroy(signal?.reason instanceof Error ? signal.reason : new Error('aborted'));
             signal?.addEventListener('abort', onAbort, { once: true });
             req.on('close', () => signal?.removeEventListener('abort', onAbort));
-            req.on('error', reject);
+            req.on('error', (e) => reject(closeOnSocketGone(e) ? new rbitcoin_readiness_1.EsploraNotReadyError() : e));
             if (init?.body !== undefined && init.body !== null) {
                 req.write(typeof init.body === 'string' ? init.body : Buffer.from(init.body));
             }
