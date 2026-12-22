@@ -11,6 +11,7 @@ const worker_threads_1 = require("worker_threads");
 const path_1 = __importDefault(require("path"));
 const mempool_1 = __importDefault(require("./mempool"));
 const PoolsRepository_1 = __importDefault(require("../repositories/PoolsRepository"));
+const template_order_1 = require("./_ordpool/template-order"); // HACK -- Ordpool block layout
 const MAX_UINT32 = Math.pow(2, 32) - 1;
 class MempoolBlocks {
     mempoolBlocks = [];
@@ -87,10 +88,15 @@ class MempoolBlocks {
                     }
                 });
             }
+            // HACK -- Ordpool block layout: the template order, so a receiver keeps the block in it
+            const ordpoolOrder = mempoolBlocks[i] && prevBlocks[i]
+                ? (0, template_order_1.templateOrderRuns)(prevBlocks[i].transactions.map(tx => tx.txid), mempoolBlocks[i].transactions.map(tx => tx.txid), added.map(tx => tx.txid))
+                : undefined;
             mempoolBlockDeltas.push({
                 added: added.map(this.compressTx),
                 removed,
                 changed: changed.map(this.compressDeltaChange),
+                ...(ordpoolOrder ? { ordpoolOrder } : {}), // HACK -- Ordpool block layout
             });
         }
         return mempoolBlockDeltas;
