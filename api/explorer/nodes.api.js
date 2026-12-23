@@ -3,10 +3,13 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+const config_1 = __importDefault(require("../../config"));
 const logger_1 = __importDefault(require("../../logger"));
 const database_1 = __importDefault(require("../../database"));
 const format_1 = require("../../utils/format");
 class NodesApi {
+    ispRankingCache = null;
+    ispRankingQuery = null;
     async $getWorldNodes() {
         try {
             let query = `
@@ -390,6 +393,31 @@ class NodesApi {
         }
     }
     async $getNodesISPRanking() {
+        if (this.ispRankingCache && Date.now() < this.ispRankingCache.expiresAt) {
+            return this.ispRankingCache.data;
+        }
+        if (!this.ispRankingQuery) {
+            const query = this.$queryNodesISPRanking()
+                .then((data) => {
+                if (this.ispRankingQuery === query) {
+                    this.ispRankingCache = { data, expiresAt: Date.now() + 1000 * config_1.default.LIGHTNING.GRAPH_REFRESH_INTERVAL };
+                }
+                return data;
+            })
+                .finally(() => {
+                if (this.ispRankingQuery === query) {
+                    this.ispRankingQuery = null;
+                }
+            });
+            this.ispRankingQuery = query;
+        }
+        return this.ispRankingQuery;
+    }
+    invalidateNodesISPRanking() {
+        this.ispRankingCache = null;
+        this.ispRankingQuery = null;
+    }
+    async $queryNodesISPRanking() {
         try {
             let query = '';
             // List all channels and the two linked ISP

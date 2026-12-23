@@ -9,9 +9,9 @@ const socks_proxy_agent_1 = require("socks-proxy-agent");
 const backend_info_1 = __importDefault(require("../api/backend-info"));
 const config_1 = __importDefault(require("../config"));
 const logger_1 = __importDefault(require("../logger"));
+const common_1 = require("../api/common");
 /** @asyncUnsafe */
 async function query(path, throwOnFail = false) {
-    const setDelay = (secs = 1) => new Promise(resolve => setTimeout(() => resolve(), secs * 1000));
     const axiosOptions = {
         headers: {
             'User-Agent': (config_1.default.MEMPOOL.USER_AGENT === 'mempool') ? `mempool/v${backend_info_1.default.getBackendInfo().version}` : `${config_1.default.MEMPOOL.USER_AGENT}`
@@ -52,7 +52,7 @@ async function query(path, throwOnFail = false) {
             retry++;
         }
         if (retry < config_1.default.MEMPOOL.EXTERNAL_MAX_RETRY) {
-            await setDelay(config_1.default.MEMPOOL.EXTERNAL_RETRY_INTERVAL);
+            await common_1.Common.sleep$(config_1.default.MEMPOOL.EXTERNAL_RETRY_INTERVAL * 1000);
         }
     }
     logger_1.default.err(`Could not connect to ${path}. All ${config_1.default.MEMPOOL.EXTERNAL_MAX_RETRY} attempts failed`);

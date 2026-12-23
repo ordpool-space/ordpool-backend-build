@@ -8,24 +8,6 @@ const logger_1 = __importDefault(require("../logger"));
 const mempool_interfaces_1 = require("../mempool.interfaces");
 const CpfpRepository_1 = __importDefault(require("./CpfpRepository"));
 class TransactionRepository {
-    async $setCluster(txid, clusterRoot) {
-        try {
-            await database_1.default.query(`
-          INSERT INTO compact_transactions
-          (
-            txid,
-            cluster
-          )
-          VALUE (UNHEX(?), UNHEX(?))
-          ON DUPLICATE KEY UPDATE
-            cluster = UNHEX(?)
-        ;`, [txid, clusterRoot, clusterRoot]);
-        }
-        catch (e) {
-            logger_1.default.err(`Cannot save transaction cpfp cluster into db. Reason: ` + (e instanceof Error ? e.message : e));
-            throw e;
-        }
-    }
     buildBatchSetQuery(txs) {
         let query = `
           INSERT IGNORE INTO compact_transactions
@@ -43,16 +25,6 @@ class TransactionRepository {
             query,
             params: values,
         };
-    }
-    async $batchSetCluster(txs) {
-        try {
-            const query = this.buildBatchSetQuery(txs);
-            await database_1.default.query(query.query, query.params);
-        }
-        catch (e) {
-            logger_1.default.err(`Cannot save cpfp transactions into db. Reason: ` + (e instanceof Error ? e.message : e));
-            throw e;
-        }
     }
     async $getCpfpInfo(txid) {
         try {
@@ -78,15 +50,19 @@ class TransactionRepository {
             throw e;
         }
     }
-    async $removeTransaction(txid) {
+    async $removeTransactions(txids) {
+        const CHUNK_SIZE = 1000;
         try {
-            await database_1.default.query(`
-          DELETE FROM compact_transactions
-          WHERE txid = UNHEX(?)
-        `, [txid]);
+            for (let i = 0; i < txids.length; i += CHUNK_SIZE) {
+                const chunk = txids.slice(i, i + CHUNK_SIZE);
+                await database_1.default.query(`
+            DELETE FROM compact_transactions
+            WHERE txid IN (${chunk.map(() => 'UNHEX(?)').join(', ')})
+          `, chunk);
+            }
         }
         catch (e) {
-            logger_1.default.warn('Cannot delete transaction cpfp info from db. Reason: ' + (e instanceof Error ? e.message : e));
+            logger_1.default.warn('Cannot bulk delete transaction cpfps info from db. Reason: ' + (e instanceof Error ? e.message : e));
             throw e;
         }
     }

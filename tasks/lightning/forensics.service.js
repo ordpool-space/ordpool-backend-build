@@ -12,7 +12,6 @@ const common_1 = require("../../api/common");
 const tempCacheSize = 10000;
 class ForensicsService {
     loggerTimer = 0;
-    closedChannelsScanBlock = 0;
     txCache = {};
     tempCached = [];
     async $startService() {

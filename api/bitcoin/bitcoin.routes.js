@@ -51,10 +51,15 @@ const api_1 = require("../../utils/api");
 const pools_updater_1 = __importDefault(require("../../tasks/pools-updater"));
 const chain_tips_1 = __importDefault(require("../chain-tips"));
 const esplora_proxy_limits_1 = require("../_ordpool/esplora-proxy-limits"); // HACK -- Ordpool
+const FlagValueRepository_1 = __importStar(require("../../repositories/FlagValueRepository"));
 const TXID_REGEX = /^[a-f0-9]{64}$/i;
 const BLOCK_HASH_REGEX = /^[a-f0-9]{64}$/i;
 const ADDRESS_REGEX = /^[a-z0-9]{2,120}$/i;
 const SCRIPT_HASH_REGEX = /^([a-f0-9]{2})+$/i;
+const MAX_TRANSACTION_TIMES = 100;
+const MAX_PSBT_INPUTS = 100;
+const MAX_OUTSPENDS_OUTPUTS = 20000;
+const JUST_NUMBERS_REGEX = /^[1-9]\d*$/;
 class BitcoinRoutes {
     initRoutes(app) {
         // HACK -- Ordpool: the block routes below call Esplora per visitor request;
@@ -70,6 +75,7 @@ class BitcoinRoutes {
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'difficulty-adjustment', this.getDifficultyChange)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'fees/recommended', this.getRecommendedFees)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'fees/precise', this.getPreciseRecommendedFees)
+            .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'fee-estimates', this.getPreciseRecommendedFeesEsploraTransformed)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'fees/mempool-blocks', this.getMempoolBlocks)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'backend-info', this.getBackendInfo)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'init-data', this.getInitData)
@@ -94,6 +100,7 @@ class BitcoinRoutes {
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'blocks-bulk/:from/:to', this.getBlocksByBulk.bind(this))
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'chain-tips', this.getChainTips.bind(this))
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'stale-tips', this.getStaleTips.bind(this))
+            .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'stale-tips/:height', this.getStaleTips.bind(this))
             .post(config_1.default.MEMPOOL.API_URL_PREFIX + 'prevouts', this.$getPrevouts)
             .post(config_1.default.MEMPOOL.API_URL_PREFIX + 'cpfp', this.getCpfpLocalTxs)
             // Temporarily add txs/package endpoint for all backends until esplora supports it
@@ -161,6 +168,52 @@ class BitcoinRoutes {
         const result = fee_api_1.default.getPreciseRecommendedFee();
         res.json(result);
     }
+    getPreciseRecommendedFeesEsploraTransformed(req, res) {
+        if (!mempool_1.default.isInSync()) {
+            res.statusCode = 503;
+            res.send('Service Unavailable');
+            return;
+        }
+        const result = fee_api_1.default.getPreciseRecommendedFee();
+        // Note: Manually tested against rust-esplora-client 0.12.3
+        // to make sure the status code and extra header didn't blow everything up.
+        // 3xx redirects with a Location header were silently followed and caused the client to
+        // blow up, 4xx and 5xx caused errors in the client as well, so only 2xx was acceptable for this endpoint.
+        // HTTP 203 Non-Authoritative Information is used to indicate
+        // that the response is not the original from the server, but a transformed version of it.
+        res.statusCode = 203;
+        res.setHeader('x-warning-from-mempool', `This endpoint is deprecated and will be removed in a future release. Please use /api/v1/fees/precise instead.`);
+        res.json({
+            '1': result.fastestFee,
+            '2': result.fastestFee,
+            '3': result.halfHourFee,
+            '4': result.halfHourFee,
+            '5': result.halfHourFee,
+            '6': result.hourFee,
+            '7': result.hourFee,
+            '8': result.hourFee,
+            '9': result.hourFee,
+            '10': result.hourFee,
+            '11': result.hourFee,
+            '12': result.hourFee,
+            '13': result.hourFee,
+            '14': result.hourFee,
+            '15': result.hourFee,
+            '16': result.hourFee,
+            '17': result.hourFee,
+            '18': result.hourFee,
+            '19': result.hourFee,
+            '20': result.hourFee,
+            '21': result.hourFee,
+            '22': result.hourFee,
+            '23': result.hourFee,
+            '24': result.hourFee,
+            '25': result.hourFee,
+            '144': result.economyFee,
+            '504': result.economyFee,
+            '1008': result.minimumFee,
+        });
+    }
     getMempoolBlocks(req, res) {
         try {
             const result = mempool_blocks_1.default.getMempoolBlocks();
@@ -172,11 +225,16 @@ class BitcoinRoutes {
     }
     getTransactionTimes(req, res) {
         if (!req.query.txId || typeof req.query.txId !== 'object') {
-            (0, api_1.handleError)(req, res, 500, 'invalid txId format');
+            (0, api_1.handleError)(req, res, 400, 'invalid txId format');
+            return;
+        }
+        const requestedTxIds = Object.values(req.query.txId);
+        if (requestedTxIds.length > MAX_TRANSACTION_TIMES) {
+            (0, api_1.handleError)(req, res, 400, 'Too many txids requested');
             return;
         }
         const txIds = [];
-        for (const txid of Object.values(req.query.txId)) {
+        for (const txid of requestedTxIds) {
             if (typeof txid === 'string' && TXID_REGEX.test(txid)) {
                 txIds.push(txid);
             }
@@ -187,7 +245,7 @@ class BitcoinRoutes {
     async $getBatchedOutspends(req, res) {
         const txids_csv = req.query.txids;
         if (!txids_csv || typeof txids_csv !== 'string') {
-            (0, api_1.handleError)(req, res, 500, 'Invalid txids format');
+            (0, api_1.handleError)(req, res, 400, 'Invalid txids format');
             return;
         }
         const txids = txids_csv.split(',');
@@ -200,16 +258,20 @@ class BitcoinRoutes {
             return;
         }
         try {
-            const batchedOutspends = await bitcoin_api_factory_1.default.$getBatchedOutspends(txids);
+            const batchedOutspends = await bitcoin_api_factory_1.default.$getBatchedOutspends(txids, MAX_OUTSPENDS_OUTPUTS);
             res.json(batchedOutspends);
         }
         catch (e) {
+            if (e instanceof Error && e.message === 'Too many outputs requested') {
+                (0, api_1.handleError)(req, res, 400, e.message);
+                return;
+            }
             (0, api_1.handleError)(req, res, 500, 'Failed to get batched outspends');
         }
     }
     async $getCpfpInfo(req, res) {
         if (!TXID_REGEX.test(req.params.txId)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid transaction ID`);
+            (0, api_1.handleError)(req, res, 400, `Invalid transaction ID`);
             return;
         }
         const tx = mempool_1.default.getMempool()[req.params.txId];
@@ -269,7 +331,7 @@ class BitcoinRoutes {
     }
     async getTransaction(req, res) {
         if (!TXID_REGEX.test(req.params.txId)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid transaction ID`);
+            (0, api_1.handleError)(req, res, 400, `Invalid transaction ID`);
             return;
         }
         try {
@@ -291,7 +353,7 @@ class BitcoinRoutes {
     }
     async getRawTransaction(req, res) {
         if (!TXID_REGEX.test(req.params.txId)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid transaction ID`);
+            (0, api_1.handleError)(req, res, 400, `Invalid transaction ID`);
             return;
         }
         try {
@@ -318,24 +380,37 @@ class BitcoinRoutes {
      */
     async postPsbtCompletion(req, res) {
         res.setHeader('content-type', 'text/plain');
+        if (typeof req.body !== 'string') {
+            (0, api_1.handleError)(req, res, 400, 'Invalid PSBT format');
+            return;
+        }
+        const rawPsbt = req.body.trim();
+        const format = rawPsbt.startsWith('cHNidP')
+            ? 'base64'
+            : /^70736274ff/i.test(rawPsbt)
+                ? 'hex'
+                : null;
+        if (!format) {
+            (0, api_1.handleError)(req, res, 400, 'Unable to parse PSBT');
+            return;
+        }
+        let psbt;
+        try {
+            psbt = format === 'base64'
+                ? bitcoinjs.Psbt.fromBase64(rawPsbt)
+                : bitcoinjs.Psbt.fromHex(rawPsbt);
+        }
+        catch {
+            (0, api_1.handleError)(req, res, 400, 'Unable to parse PSBT');
+            return;
+        }
+        if (psbt.data.inputs.length > MAX_PSBT_INPUTS) {
+            (0, api_1.handleError)(req, res, 400, 'Too many inputs');
+            return;
+        }
         const notFoundError = `Couldn't get transaction hex for parent of input`;
         try {
-            let psbt;
-            let format;
             let isModified = false;
-            try {
-                psbt = bitcoinjs.Psbt.fromBase64(req.body);
-                format = 'base64';
-            }
-            catch (e1) {
-                try {
-                    psbt = bitcoinjs.Psbt.fromHex(req.body);
-                    format = 'hex';
-                }
-                catch (e2) {
-                    throw new Error(`Unable to parse PSBT`);
-                }
-            }
             for (const [index, input] of psbt.data.inputs.entries()) {
                 if (!input.nonWitnessUtxo) {
                     // Buffer.from ensures it won't be modified in place by reverse()
@@ -382,7 +457,7 @@ class BitcoinRoutes {
     }
     async getTransactionStatus(req, res) {
         if (!TXID_REGEX.test(req.params.txId)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid transaction ID`);
+            (0, api_1.handleError)(req, res, 400, `Invalid transaction ID`);
             return;
         }
         try {
@@ -401,7 +476,7 @@ class BitcoinRoutes {
     }
     async getStrippedBlockTransactions(req, res) {
         if (!BLOCK_HASH_REGEX.test(req.params.hash)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid block hash`);
+            (0, api_1.handleError)(req, res, 400, `Invalid block hash`);
             return;
         }
         try {
@@ -415,11 +490,11 @@ class BitcoinRoutes {
     }
     async getStrippedBlockTransaction(req, res) {
         if (!BLOCK_HASH_REGEX.test(req.params.hash)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid block hash`);
+            (0, api_1.handleError)(req, res, 400, `Invalid block hash`);
             return;
         }
         if (!TXID_REGEX.test(req.params.txid)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid transaction ID`);
+            (0, api_1.handleError)(req, res, 400, `Invalid transaction ID`);
             return;
         }
         try {
@@ -437,7 +512,7 @@ class BitcoinRoutes {
     }
     async getBlock(req, res) {
         if (!BLOCK_HASH_REGEX.test(req.params.hash)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid block hash`);
+            (0, api_1.handleError)(req, res, 400, `Invalid block hash`);
             return;
         }
         try {
@@ -470,7 +545,7 @@ class BitcoinRoutes {
     }
     async getBlockHeader(req, res) {
         if (!BLOCK_HASH_REGEX.test(req.params.hash)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid block hash`);
+            (0, api_1.handleError)(req, res, 400, `Invalid block hash`);
             return;
         }
         try {
@@ -484,7 +559,7 @@ class BitcoinRoutes {
     }
     async getBlockAuditSummary(req, res) {
         if (!BLOCK_HASH_REGEX.test(req.params.hash)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid block hash`);
+            (0, api_1.handleError)(req, res, 400, `Invalid block hash`);
             return;
         }
         try {
@@ -504,11 +579,11 @@ class BitcoinRoutes {
     }
     async $getBlockTxAuditSummary(req, res) {
         if (!BLOCK_HASH_REGEX.test(req.params.hash)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid block hash`);
+            (0, api_1.handleError)(req, res, 400, `Invalid block hash`);
             return;
         }
         if (!TXID_REGEX.test(req.params.txid)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid transaction ID`);
+            (0, api_1.handleError)(req, res, 400, `Invalid transaction ID`);
             return;
         }
         try {
@@ -556,12 +631,12 @@ class BitcoinRoutes {
                 return;
             }
             const from = parseInt(req.params.from, 10);
-            if (!req.params.from || from < 0) {
+            if (!req.params.from || isNaN(from) || from < 0) {
                 (0, api_1.handleError)(req, res, 400, `Parameter 'from' must be a block height (integer)`);
                 return;
             }
             const to = req.params.to === undefined ? await bitcoin_api_factory_1.default.$getBlockHeightTip() : parseInt(req.params.to, 10);
-            if (to < 0) {
+            if (isNaN(to) || to < 0) {
                 (0, api_1.handleError)(req, res, 400, `Parameter 'to' must be a block height (integer)`);
                 return;
             }
@@ -605,15 +680,21 @@ class BitcoinRoutes {
     async getStaleTips(req, res) {
         try {
             if (['mainnet', 'testnet', 'signet', 'testnet4', 'regtest'].includes(config_1.default.MEMPOOL.NETWORK)) { // Bitcoin
-                res.setHeader('Expires', new Date(Date.now() + 1000 * 60).toUTCString());
-                const tips = await chain_tips_1.default.getStaleTips();
-                if (tips.length > 0) {
-                    res.json(tips);
-                }
-                else {
-                    (0, api_1.handleError)(req, res, 503, `Temporarily unavailable`);
+                if (!common_1.Common.indexingEnabled()) {
+                    (0, api_1.handleError)(req, res, 404, `Indexing is required for this API`);
                     return;
                 }
+                let fromHeight;
+                if (req.params.height !== undefined) {
+                    fromHeight = parseInt(req.params.height, 10);
+                    if (isNaN(fromHeight) || fromHeight < 0) {
+                        (0, api_1.handleError)(req, res, 400, `Parameter 'height' must be a block height (integer)`);
+                        return;
+                    }
+                }
+                res.setHeader('Expires', new Date(Date.now() + 1000 * 60).toUTCString());
+                const tips = await chain_tips_1.default.$getStaleTipsPage(fromHeight, 25);
+                res.json(tips);
             }
             else { // Liquid
                 (0, api_1.handleError)(req, res, 404, `This API is only available for Bitcoin networks`);
@@ -660,7 +741,7 @@ class BitcoinRoutes {
     }
     async getBlockTransactions(req, res) {
         if (!BLOCK_HASH_REGEX.test(req.params.hash)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid block hash`);
+            (0, api_1.handleError)(req, res, 400, `Invalid block hash`);
             return;
         }
         try {
@@ -701,7 +782,7 @@ class BitcoinRoutes {
             return;
         }
         if (!ADDRESS_REGEX.test(req.params.address)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid address`);
+            (0, api_1.handleError)(req, res, 400, `Invalid address`);
             return;
         }
         try {
@@ -726,7 +807,7 @@ class BitcoinRoutes {
             return;
         }
         if (!ADDRESS_REGEX.test(req.params.address)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid address`);
+            (0, api_1.handleError)(req, res, 400, `Invalid address`);
             return;
         }
         try {
@@ -755,7 +836,7 @@ class BitcoinRoutes {
             return;
         }
         if (!ADDRESS_REGEX.test(req.params.address)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid address`);
+            (0, api_1.handleError)(req, res, 400, `Invalid address`);
             return;
         }
         try {
@@ -786,13 +867,11 @@ class BitcoinRoutes {
             return;
         }
         if (!SCRIPT_HASH_REGEX.test(req.params.scripthash)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid scripthash`);
+            (0, api_1.handleError)(req, res, 400, `Invalid scripthash`);
             return;
         }
         try {
-            // electrum expects scripthashes in little-endian
-            const electrumScripthash = req.params.scripthash.match(/../g)?.reverse().join('') ?? '';
-            const addressData = await bitcoin_api_factory_1.default.$getScriptHash(electrumScripthash);
+            const addressData = await bitcoin_api_factory_1.default.$getScriptHash(req.params.scripthash.toLowerCase());
             res.json(addressData);
         }
         catch (e) {
@@ -809,17 +888,15 @@ class BitcoinRoutes {
             return;
         }
         if (!SCRIPT_HASH_REGEX.test(req.params.scripthash)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid scripthash`);
+            (0, api_1.handleError)(req, res, 400, `Invalid scripthash`);
             return;
         }
         try {
-            // electrum expects scripthashes in little-endian
-            const electrumScripthash = req.params.scripthash.match(/../g)?.reverse().join('') ?? '';
             let lastTxId = '';
             if (req.query.after_txid && typeof req.query.after_txid === 'string') {
                 lastTxId = req.query.after_txid;
             }
-            const transactions = await bitcoin_api_factory_1.default.$getScriptHashTransactions(electrumScripthash, lastTxId);
+            const transactions = await bitcoin_api_factory_1.default.$getScriptHashTransactions(req.params.scripthash.toLowerCase(), lastTxId);
             res.json(transactions);
         }
         catch (e) {
@@ -836,13 +913,11 @@ class BitcoinRoutes {
             return;
         }
         if (!SCRIPT_HASH_REGEX.test(req.params.scripthash)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid scripthash`);
+            (0, api_1.handleError)(req, res, 400, `Invalid scripthash`);
             return;
         }
         try {
-            // electrum expects scripthashes in little-endian
-            const electrumScripthash = req.params.scripthash.match(/../g)?.reverse().join('') ?? '';
-            const addressData = await bitcoin_api_factory_1.default.$getScriptHashUtxos(electrumScripthash);
+            const addressData = await bitcoin_api_factory_1.default.$getScriptHashUtxos(req.params.scripthash.toLowerCase());
             res.json(addressData);
         }
         catch (e) {
@@ -964,7 +1039,7 @@ class BitcoinRoutes {
     }
     async getRawBlock(req, res) {
         if (!BLOCK_HASH_REGEX.test(req.params.hash)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid block hash`);
+            (0, api_1.handleError)(req, res, 400, `Invalid block hash`);
             return;
         }
         try {
@@ -978,7 +1053,7 @@ class BitcoinRoutes {
     }
     async getTxIdsForBlock(req, res) {
         if (!BLOCK_HASH_REGEX.test(req.params.hash)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid block hash`);
+            (0, api_1.handleError)(req, res, 400, `Invalid block hash`);
             return;
         }
         try {
@@ -991,7 +1066,7 @@ class BitcoinRoutes {
     }
     async validateAddress(req, res) {
         if (!ADDRESS_REGEX.test(req.params.address)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid address`);
+            (0, api_1.handleError)(req, res, 400, `Invalid address`);
             return;
         }
         try {
@@ -1004,7 +1079,7 @@ class BitcoinRoutes {
     }
     async getRbfHistory(req, res) {
         if (!TXID_REGEX.test(req.params.txId)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid transaction ID`);
+            (0, api_1.handleError)(req, res, 400, `Invalid transaction ID`);
             return;
         }
         try {
@@ -1039,7 +1114,7 @@ class BitcoinRoutes {
     }
     async getCachedTx(req, res) {
         if (!TXID_REGEX.test(req.params.txId)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid transaction ID`);
+            (0, api_1.handleError)(req, res, 400, `Invalid transaction ID`);
             return;
         }
         try {
@@ -1057,20 +1132,24 @@ class BitcoinRoutes {
     }
     async getTransactionOutspends(req, res) {
         if (!TXID_REGEX.test(req.params.txId)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid transaction ID`);
+            (0, api_1.handleError)(req, res, 400, `Invalid transaction ID`);
             return;
         }
         try {
-            const result = await bitcoin_api_factory_1.default.$getOutspends(req.params.txId);
+            const result = await bitcoin_api_factory_1.default.$getOutspends(req.params.txId, MAX_OUTSPENDS_OUTPUTS);
             res.json(result);
         }
         catch (e) {
+            if (e instanceof Error && e.message === 'Too many outputs requested') {
+                (0, api_1.handleError)(req, res, 400, e.message);
+                return;
+            }
             (0, api_1.handleError)(req, res, 500, 'Failed to get transaction outspends');
         }
     }
     async getTransactionMerkleProof(req, res) {
         if (!TXID_REGEX.test(req.params.txId)) {
-            (0, api_1.handleError)(req, res, 501, `Invalid transaction ID`);
+            (0, api_1.handleError)(req, res, 400, `Invalid transaction ID`);
             return;
         }
         try {
@@ -1093,6 +1172,53 @@ class BitcoinRoutes {
         }
         catch (e) {
             (0, api_1.handleError)(req, res, 500, 'Failed to get difficulty change');
+        }
+    }
+    async getTxCountPerFlagValue(req, res) {
+        try {
+            if (!common_1.Common.blocksSummariesIndexingEnabled()) {
+                (0, api_1.handleError)(req, res, 404, `Block summaries indexing is required for this API`);
+                return;
+            }
+            const presets = FlagValueRepository_1.INTERVAL_PRESETS;
+            const operations = ['and', 'or', 'nor', undefined];
+            const intervals = Object.keys(presets);
+            const interval = req.params.interval;
+            if (!intervals.includes(interval)) {
+                (0, api_1.handleError)(req, res, 400, `Invalid interval, must be one of ${intervals.toString()}`);
+                return;
+            }
+            const validBucketSizes = presets[interval].bucketSizes;
+            const rawBucketSize = req.params.bucketSize;
+            const bucketSize = rawBucketSize === undefined ? validBucketSizes[0] : Number(rawBucketSize);
+            if (!Number.isInteger(bucketSize) || !validBucketSizes.includes(bucketSize)) {
+                (0, api_1.handleError)(req, res, 400, `Invalid bucket size, must be ${validBucketSizes.toString()}`);
+                return;
+            }
+            if (!operations.includes(req.params.op)) {
+                (0, api_1.handleError)(req, res, 400, `Invalid operation, must be 'and', 'or', 'nor' or undefined.`);
+                return;
+            }
+            if (req.params.mask && !JUST_NUMBERS_REGEX.test(req.params.mask)) {
+                (0, api_1.handleError)(req, res, 400, `Invalid mask value, must be a positive integer`);
+                return;
+            }
+            const op = (req.params.op);
+            const mask = BigInt(req.params.mask ?? 0n);
+            const { tip, tail } = await FlagValueRepository_1.default.$getTipAndTailIndexedByBucketSize(bucketSize) || { tip: undefined, tail: undefined };
+            if (tip === undefined || tail === undefined) {
+                (0, api_1.handleError)(req, res, 400, `Failed to get latest indexed flag values for ${interval}`);
+                return;
+            }
+            const totalCount = await FlagValueRepository_1.default.$getTotalBlocksIndexedByBucketSize(bucketSize === 1 ? 1008 : bucketSize) ?? tip - tail;
+            const startHeight = presets[interval].retentionSpan !== -1 ? (tip - presets[interval].retentionSpan) : -1;
+            const txsCount = await FlagValueRepository_1.default.$queryTxCountBasedOnMask(mask, bucketSize, op, startHeight);
+            res.header('X-total-count', totalCount.toString());
+            res.header('Expires', new Date(Date.now() + 1000 * 3600 * 24 * (presets[interval].bucketSizes[0] / 144)).toUTCString());
+            res.send(txsCount);
+        }
+        catch (e) {
+            (0, api_1.handleError)(req, res, 400, e instanceof Error ? e.message : 'Failed to get flag values');
         }
     }
     async $postTransaction(req, res) {
@@ -1136,7 +1262,7 @@ class BitcoinRoutes {
             const rawTxs = common_1.Common.getTransactionsFromRequest(req);
             const maxfeerate = parseFloat(req.query.maxfeerate);
             const maxburnamount = parseFloat(req.query.maxburnamount);
-            const result = await bitcoin_client_1.default.submitPackage(rawTxs, maxfeerate ?? undefined, maxburnamount ?? undefined);
+            const result = await bitcoin_client_1.default.submitPackage(rawTxs, Number.isFinite(maxfeerate) ? maxfeerate : undefined, Number.isFinite(maxburnamount) ? maxburnamount : undefined);
             res.send(result);
         }
         catch (e) {
@@ -1210,7 +1336,11 @@ class BitcoinRoutes {
                 return;
             }
             if (transactions.length > 1) {
-                (0, api_1.handleError)(req, res, 400, 'More than one transaction is not supported yet');
+                (0, api_1.handleError)(req, res, 400, 'More than one transaction is not supported');
+                return;
+            }
+            if (transactions[0].vin.length + transactions[0].vout.length > 2500) {
+                (0, api_1.handleError)(req, res, 400, 'Too many inputs and outputs');
                 return;
             }
             const cpfpInfo = (0, cpfp_1.calculateMempoolTxCpfp)(transactions[0], mempool_1.default.getMempool(), true);

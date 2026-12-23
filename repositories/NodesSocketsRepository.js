@@ -27,12 +27,13 @@ class NodesSocketsRepository {
             return 0;
         }
         try {
+            const placeholders = addresses.map(() => '?').join(',');
             const query = `
         DELETE FROM nodes_sockets
         WHERE public_key = ?
-        AND socket NOT IN (${addresses.map(id => `"${id}"`).join(',')})
+        AND socket NOT IN (${placeholders})
       `;
-            const [result] = await database_1.default.query(query, [publicKey]);
+            const [result] = await database_1.default.query(query, [publicKey, ...addresses]);
             return result.affectedRows;
         }
         catch (e) {

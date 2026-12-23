@@ -108,20 +108,6 @@ class BlocksAuditRepositories {
         }
     }
     /** @asyncSafe */
-    async $getBlockTemplateAlgo(hash) {
-        try {
-            const [rows] = await database_1.default.query(`SELECT template_algo FROM blocks_audits WHERE hash = ?`, [hash]);
-            if (rows.length) {
-                return rows[0].template_algo;
-            }
-            return null;
-        }
-        catch (e) {
-            logger_1.default.err(`Cannot fetch block template algo from db. Reason: ` + (e instanceof Error ? e.message : e));
-            return null;
-        }
-    }
-    /** @asyncSafe */
     async $getBlockTxAudit(hash, txid) {
         try {
             const blockAudit = await this.$getBlockAudit(hash);

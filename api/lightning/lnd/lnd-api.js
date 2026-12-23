@@ -54,14 +54,6 @@ class LndApi {
             logger_1.default.err(`Could not initialize LND Macaroon/TLS Cert. Disabling LIGHTNING. ` + (e instanceof Error ? e.message : e));
         }
     }
-    async $getNetworkInfo() {
-        return axios_1.default.get(config_1.default.LND.REST_API_URL + '/v1/graph/info', this.axiosConfig)
-            .then((response) => response.data);
-    }
-    async $getInfo() {
-        return axios_1.default.get(config_1.default.LND.REST_API_URL + '/v1/getinfo', this.axiosConfig)
-            .then((response) => response.data);
-    }
     /** @asyncUnsafe */
     async $getNetworkGraph() {
         const graph = await axios_1.default.get(config_1.default.LND.REST_API_URL + '/v1/graph', this.axiosConfig)

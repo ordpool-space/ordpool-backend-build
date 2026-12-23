@@ -81,7 +81,18 @@ class BlockProcessor {
         else {
             projectedBlocks = await mempool_blocks_1.default.$makeBlockTemplates(transactionIds, auditMempool, candidates, false, isAccelerated, pool.uniqueId);
         }
-        const auditResult = audit_1.default.auditBlock(block.height, transactions, projectedBlocks, auditMempool);
+        const poolAccelerated = audit_1.default.getPoolAcceleratedTxids(auditMempool, accelerations, pool.uniqueId);
+        const auditResult = audit_1.default.auditBlock(transactions, projectedBlocks, auditMempool, poolAccelerated);
+        // copy rather than mutate, since projectedBlocks may be the live mempool blocks on GBT failure
+        if (projectedBlocks[0]?.transactions) {
+            projectedBlocks = [
+                {
+                    ...projectedBlocks[0],
+                    transactions: projectedBlocks[0].transactions.map(tx => ({ ...tx, acc: poolAccelerated.has(tx.txid) || undefined })),
+                },
+                ...projectedBlocks.slice(1),
+            ];
+        }
         const stripped = projectedBlocks[0]?.transactions ? projectedBlocks[0].transactions : [];
         let totalFees = 0;
         let totalWeight = 0;

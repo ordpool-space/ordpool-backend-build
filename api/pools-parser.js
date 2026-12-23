@@ -36,7 +36,7 @@ class PoolsParser {
      * @param pools
      * @asyncUnsafe
      */
-    async migratePoolsJson() {
+    async migratePoolsJson(connection) {
         /* HACK -- Ordpool: the block caches are dropped only when a pool definition
            changed (`clearCache` below). Upstream runs this only when pools-v2.json
            changed; ordpool's loadBundledPools runs it on every start, where an
@@ -79,7 +79,7 @@ class PoolsParser {
                 // New mining pool
                 const slug = pool.name.replace(/[^a-z0-9]/gi, '').toLowerCase();
                 logger_1.default.debug(`Inserting new mining pool ${pool.name}`);
-                await PoolsRepository_1.default.$insertNewMiningPool(pool, slug);
+                await PoolsRepository_1.default.$insertNewMiningPool(pool, slug, connection);
                 reindexUnknown = true;
                 clearCache = true;
             }
@@ -88,23 +88,23 @@ class PoolsParser {
                     // Pool has been renamed
                     const newSlug = pool.name.replace(/[^a-z0-9]/gi, '').toLowerCase();
                     logger_1.default.warn(`Renaming ${poolDB.name} mining pool to ${pool.name}. Slug has been updated. Maybe you want to make a redirection from 'https://mempool.space/mining/pool/${poolDB.slug}' to 'https://mempool.space/mining/pool/${newSlug}`);
-                    await PoolsRepository_1.default.$renameMiningPool(poolDB.id, newSlug, pool.name);
+                    await PoolsRepository_1.default.$renameMiningPool(poolDB.id, newSlug, pool.name, connection);
                     clearCache = true;
                 }
                 if (poolDB.link !== pool.link) {
                     // Pool link has changed
                     logger_1.default.debug(`Updating link for ${pool.name} mining pool`);
-                    await PoolsRepository_1.default.$updateMiningPoolLink(poolDB.id, pool.link);
+                    await PoolsRepository_1.default.$updateMiningPoolLink(poolDB.id, pool.link, connection);
                     clearCache = true;
                 }
                 if (JSON.stringify(pool.addresses) !== poolDB.addresses ||
                     JSON.stringify(pool.regexes) !== poolDB.regexes) {
                     // Pool addresses changed or coinbase tags changed
                     logger_1.default.notice(`Updating addresses and/or coinbase tags for ${pool.name} mining pool.`);
-                    await PoolsRepository_1.default.$updateMiningPoolTags(poolDB.id, pool.addresses, pool.regexes);
+                    await PoolsRepository_1.default.$updateMiningPoolTags(poolDB.id, pool.addresses, pool.regexes, connection);
                     reindexUnknown = true;
                     clearCache = true;
-                    await this.$reindexBlocksForPool(poolDB.id);
+                    await this.$reindexBlocksForPool(poolDB.id, connection);
                 }
             }
         }
@@ -117,23 +117,34 @@ class PoolsParser {
             else {
                 unknownPool = this.unknownPool;
             }
-            await this.$reindexBlocksForPool(unknownPool.id);
+            await this.$reindexBlocksForPool(unknownPool.id, connection);
         }
-        // refresh the in-memory block cache with the reindexed data
         if (clearCache) {
             // HACK -- Ordpool: a pool definition changed, so cached blocks may carry
             // the wrong mining pool (usually unknown blocks): the next cache load
             // skips them (see the note at the top of this method).
             disk_cache_1.default.setIgnoreBlocksCache();
             redis_cache_1.default.setIgnoreBlocksCache();
-            for (const block of blocks_1.default.getBlocks()) {
-                const reindexedBlock = await blocks_1.default.$indexBlock(block.id, undefined, false, false); // HACK -- Ordpool: only extras.pool is read
-                block.extras.pool = reindexedBlock.extras.pool;
-            }
-            // update persistent cache with the reindexed data
-            void disk_cache_1.default.$saveCacheToDisk();
-            void redis_cache_1.default.$updateBlocks(blocks_1.default.getBlocks());
         }
+        return clearCache;
+    }
+    /** @asyncUnsafe */
+    async $refreshStaleBlocks(sha, fromHeight) {
+        const [rows] = await database_1.default.query(`
+      SELECT hash, pool_id, coinbase_raw, coinbase_addresses
+      FROM blocks
+      WHERE definition_hash = ?
+      AND height >= ?
+    `, [sha, fromHeight]);
+        await this.$reassignBlocks(rows);
+        for (const block of blocks_1.default.getBlocks()) {
+            const reindexedBlock = await blocks_1.default.$indexBlock(block.id, undefined, false, false); // HACK -- Ordpool: only extras.pool is read
+            block.extras.pool = reindexedBlock.extras.pool;
+        }
+        // update persistent cache with the reindexed data
+        void disk_cache_1.default.$saveCacheToDisk();
+        void redis_cache_1.default.$updateBlocks(blocks_1.default.getBlocks());
+        void mining_1.default.$rebuildPoolsStatsCache();
     }
     matchBlockMiner(scriptsig, addresses, pools) {
         const asciiScriptSig = transaction_utils_1.default.hex2ascii(scriptsig);
@@ -195,7 +206,7 @@ class PoolsParser {
      * @param pool local id of existing pool to reindex
      * @asyncUnsafe
      */
-    async $reindexBlocksForPool(poolId) {
+    async $reindexBlocksForPool(poolId, connection) {
         let firstKnownBlockPool = 130635; // https://mempool.space/block/0000000000000a067d94ff753eec72830f1205ad3a4c216a08a80c832e551a52
         if (config_1.default.MEMPOOL.NETWORK === 'testnet') {
             firstKnownBlockPool = 21106; // https://mempool.space/testnet/block/0000000070b701a5b6a1b965f6a38e0472e70b2bb31b973e4638dec400877581
@@ -204,15 +215,19 @@ class PoolsParser {
             firstKnownBlockPool = 0;
         }
         const [blocks] = await database_1.default.query(`
-      SELECT height, hash, coinbase_raw, coinbase_addresses
+      SELECT height, hash, pool_id, coinbase_raw, coinbase_addresses
       FROM blocks
       WHERE pool_id = ?
       AND height >= ?
       ORDER BY height DESC
-    `, [poolId, firstKnownBlockPool]);
+    `, [poolId, firstKnownBlockPool], 'debug', connection);
+        await this.$reassignBlocks(blocks, connection);
+    }
+    /** @asyncUnsafe */
+    async $reassignBlocks(blocks, connection) {
         let pools = [];
         if (config_1.default.DATABASE.ENABLED === true) {
-            pools = await PoolsRepository_1.default.$getPools();
+            pools = await PoolsRepository_1.default.$getPools(connection);
         }
         else {
             pools = this.miningPools;
@@ -221,14 +236,16 @@ class PoolsParser {
         for (const block of blocks) {
             const addresses = JSON.parse(block.coinbase_addresses) || [];
             const newPool = this.matchBlockMiner(block.coinbase_raw, addresses, pools);
-            if (newPool && newPool.id !== poolId) {
+            if (newPool && newPool.id !== block.pool_id) {
                 changed++;
-                await BlocksRepository_1.default.$savePool(block.hash, newPool.id);
+                await BlocksRepository_1.default.$savePool(block.hash, newPool.id, connection);
             }
         }
         logger_1.default.info(`${changed} blocks assigned to a new pool`, logger_1.default.tags.mining);
-        // Re-index hashrates and difficulty adjustments later
-        mining_1.default.reindexHashrateRequested = true;
+        if (changed > 0) {
+            // Re-index hashrates and difficulty adjustments later
+            mining_1.default.reindexHashrateRequested = true;
+        }
     }
 }
 exports.default = new PoolsParser();

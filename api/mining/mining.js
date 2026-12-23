@@ -1,33 +1,55 @@
 "use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || function (mod) {
+    if (mod && mod.__esModule) return mod;
+    var result = {};
+    if (mod != null) for (var k in mod) if (k !== "default" && Object.prototype.hasOwnProperty.call(mod, k)) __createBinding(result, mod, k);
+    __setModuleDefault(result, mod);
+    return result;
+};
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 const BlocksRepository_1 = __importDefault(require("../../repositories/BlocksRepository"));
-const PoolsRepository_1 = __importDefault(require("../../repositories/PoolsRepository"));
+const PoolsRepository_1 = __importStar(require("../../repositories/PoolsRepository"));
 const HashratesRepository_1 = __importDefault(require("../../repositories/HashratesRepository"));
 const bitcoin_client_1 = __importDefault(require("../bitcoin/bitcoin-client"));
 const logger_1 = __importDefault(require("../../logger"));
 const common_1 = require("../common");
 const loading_indicators_1 = __importDefault(require("../loading-indicators"));
 const DifficultyAdjustmentsRepository_1 = __importDefault(require("../../repositories/DifficultyAdjustmentsRepository"));
-const single_flight_cache_1 = require("../_ordpool/single-flight-cache");
 const loop_yielder_1 = require("../_ordpool/loop-yielder"); // HACK -- Ordpool: chunked loops in the hourly indexer
 const config_1 = __importDefault(require("../../config"));
 const BlocksAuditsRepository_1 = __importDefault(require("../../repositories/BlocksAuditsRepository"));
 const PricesRepository_1 = __importDefault(require("../../repositories/PricesRepository"));
 const bitcoin_api_factory_1 = __importDefault(require("../bitcoin/bitcoin-api-factory"));
 const database_1 = __importDefault(require("../../database"));
+const mining_stats_cache_1 = __importDefault(require("./mining-stats-cache"));
 class Mining {
     blocksPriceIndexingRunning = false;
-    // HACK -- Ordpool: pools-stats cache (mechanism in _ordpool/single-flight-cache.ts).
-    // 5 min TTL: pool-dominance stats over a multi-day/month window change
-    // negligibly minute-to-minute, while the underlying aggregation is expensive.
-    poolsStatsCache = new single_flight_cache_1.SingleFlightCache(5 * 60 * 1000, 'pools stats');
     lastHashrateIndexingDate = null;
     lastWeeklyHashrateIndexingDate = null;
     reindexHashrateRequested = false;
     reindexDifficultyAdjustmentRequested = false;
+    static RESYNC_MS = 600000;
+    poolsStatsCache = new mining_stats_cache_1.default('poolsStats', this.$queryAllPoolsStats.bind(this), Mining.RESYNC_MS);
+    poolsHistoricalHashrateCache = new mining_stats_cache_1.default('poolsHistoricalHashrate', this.$queryAllPoolsHashrate.bind(this), Mining.RESYNC_MS);
     genesisData = null;
     /**
      * Get historical blocks health
@@ -56,81 +78,139 @@ class Mining {
     /**
      * Get historical block fee rates percentiles
      */
-    async $getHistoricalBlockFeeRates(interval = null) {
-        return await BlocksRepository_1.default.$getHistoricalBlockFeeRates(this.getTimeRange(interval), common_1.Common.getSqlInterval(interval));
+    async $getHistoricalBlockFeeRates(interval = null, precise = false) {
+        return await BlocksRepository_1.default.$getHistoricalBlockFeeRates(this.getTimeRange(interval), common_1.Common.getSqlInterval(interval), precise);
     }
     /**
-     * Get historical block sizes
+     * Get historical block sizes and weights
      */
-    async $getHistoricalBlockSizes(interval = null) {
-        return await BlocksRepository_1.default.$getHistoricalBlockSizes(this.getTimeRange(interval), common_1.Common.getSqlInterval(interval));
+    async $getHistoricalBlockSizesAndWeights(interval = null) {
+        return await BlocksRepository_1.default.$getHistoricalBlockSizesAndWeights(this.getTimeRange(interval), common_1.Common.getSqlInterval(interval));
     }
-    /**
-     * Get historical block weights
-     */
-    async $getHistoricalBlockWeights(interval = null) {
-        return await BlocksRepository_1.default.$getHistoricalBlockWeights(this.getTimeRange(interval), common_1.Common.getSqlInterval(interval));
+    /** @asyncUnsafe */
+    async $queryAllPoolsStats() {
+        const poolsInfoPerInterval = await PoolsRepository_1.default.$getPoolsInfoPerInterval();
+        const estimatedHashrates = await this.$getEstimatedHashrates();
+        const statsByInterval = {};
+        for (const interval of PoolsRepository_1.POOLS_STATS_INTERVALS) {
+            let rank = 1;
+            let blockCount = 0;
+            const poolStats = [];
+            poolsInfoPerInterval[interval].forEach((poolInfo) => {
+                poolStats.push({
+                    poolId: poolInfo.poolId,
+                    name: poolInfo.name,
+                    link: poolInfo.link,
+                    blockCount: poolInfo.blockCount,
+                    rank: rank++,
+                    emptyBlocks: poolInfo.emptyBlocks,
+                    slug: poolInfo.slug,
+                    avgMatchRate: poolInfo.avgMatchRate !== null ? Math.round(100 * poolInfo.avgMatchRate) / 100 : null,
+                    avgFeeDelta: poolInfo.avgFeeDelta,
+                    poolUniqueId: poolInfo.poolUniqueId
+                });
+                blockCount += poolInfo.blockCount;
+            });
+            statsByInterval[interval] = { pools: poolStats, blockCount: blockCount, ...estimatedHashrates };
+        }
+        return statsByInterval;
     }
-    /**
-     * Generate high level overview of the pool ranks and general stats.
-     *
-     * HACK -- Ordpool: served through a short-TTL cache + single-flight +
-     * stale-while-revalidate (mechanism in api/_ordpool/single-flight-cache.ts).
-     * $computePoolsStats runs a heavy blocks x pools x blocks_audits aggregation
-     * with no edge cache; under steady crawler traffic every request re-ran it
-     * concurrently and stacked ~100 copies of the same query, melting shared
-     * MariaDB (prod incident 2026-09-07, api.ordpool.space /mining/pools/:interval).
-     * The cache collapses concurrent misses to one query and serves stale during a
-     * background refresh, so no caller eats the cold recompute on a TTL rollover.
-     */
-    $getPoolsStats(interval) {
-        // Canonicalize the cache key: getSqlInterval returns null for anything off its
-        // fixed whitelist, so unknown/rotating intervals all collapse to one all-time
-        // key instead of each becoming a distinct cold single-flight miss (re-running
-        // the heavy aggregation) and a permanent, never-evicted Map entry. The key set
-        // is thus bounded to the whitelist + 'all'. $computePoolsStats re-normalizes
-        // the raw interval the same way, so the cached value matches the key.
-        const key = common_1.Common.getSqlInterval(interval) ?? 'all';
-        return this.poolsStatsCache.get(key, () => this.$computePoolsStats(interval));
-    }
-    async $computePoolsStats(interval) {
-        const poolsStatistics = {};
-        const poolsInfo = await PoolsRepository_1.default.$getPoolsInfo(interval);
-        const emptyBlocks = await BlocksRepository_1.default.$countEmptyBlocks(null, interval);
-        const poolsStats = [];
-        let rank = 1;
-        poolsInfo.forEach((poolInfo) => {
-            const emptyBlocksCount = emptyBlocks.filter((emptyCount) => emptyCount.poolId === poolInfo.poolId);
-            const poolStat = {
-                poolId: poolInfo.poolId,
-                name: poolInfo.name,
-                link: poolInfo.link,
-                blockCount: poolInfo.blockCount,
-                rank: rank++,
-                emptyBlocks: emptyBlocksCount.length > 0 ? emptyBlocksCount[0]['count'] : 0,
-                slug: poolInfo.slug,
-                avgMatchRate: poolInfo.avgMatchRate !== null ? Math.round(100 * poolInfo.avgMatchRate) / 100 : null,
-                avgFeeDelta: poolInfo.avgFeeDelta,
-                poolUniqueId: poolInfo.poolUniqueId
-            };
-            poolsStats.push(poolStat);
-        });
-        poolsStatistics['pools'] = poolsStats;
-        const blockCount = await BlocksRepository_1.default.$blockCount(null, interval);
-        poolsStatistics['blockCount'] = blockCount;
-        const totalBlock24h = await BlocksRepository_1.default.$blockCount(null, '24h');
-        const totalBlock3d = await BlocksRepository_1.default.$blockCount(null, '3d');
-        const totalBlock1w = await BlocksRepository_1.default.$blockCount(null, '1w');
+    async $getPoolsStats(interval) {
         try {
-            poolsStatistics['lastEstimatedHashrate'] = await bitcoin_client_1.default.getNetworkHashPs(totalBlock24h);
-            poolsStatistics['lastEstimatedHashrate3d'] = await bitcoin_client_1.default.getNetworkHashPs(totalBlock3d);
-            poolsStatistics['lastEstimatedHashrate1w'] = await bitcoin_client_1.default.getNetworkHashPs(totalBlock1w);
+            const cachedResult = await this.poolsStatsCache.$get(interval && common_1.Common.getSqlInterval(interval) ? interval : 'all');
+            return cachedResult;
         }
         catch (e) {
-            poolsStatistics['lastEstimatedHashrate'] = 0;
-            logger_1.default.debug('Bitcoin Core is not available, using zeroed value for current hashrate', logger_1.default.tags.mining);
+            logger_1.default.err(`Failed to get pools stats. Reason: ` + (e instanceof Error ? e.message : e), logger_1.default.tags.mining);
+            throw e;
         }
-        return poolsStatistics;
+    }
+    markPoolsStatsDirty() {
+        this.poolsStatsCache.markDirty();
+    }
+    /** @asyncSafe */
+    $rebuildPoolsStatsCache() {
+        return this.poolsStatsCache.$invalidate();
+    }
+    /**
+     * Estimated network hashrate over the last `blockCount` blocks.
+     * Core rejects a lookup of 0 blocks, and one failed window must not zero the others.
+     *
+     * @asyncSafe
+     */
+    async $getEstimatedHashrate(blockCount) {
+        if (blockCount <= 0) {
+            return 0;
+        }
+        try {
+            return await bitcoin_client_1.default.getNetworkHashPs(blockCount);
+        }
+        catch (e) {
+            logger_1.default.debug(`Bitcoin Core is not available, using zeroed value for current hashrate over ${blockCount} blocks`, logger_1.default.tags.mining);
+            return 0;
+        }
+    }
+    /** @asyncUnsafe */
+    async $getEstimatedHashrates() {
+        // the three windows are independent, and getnetworkhashps is the slowest part of a rebuild,
+        // so they run concurrently rather than as six sequential round trips
+        const [totalBlock24h, totalBlock3d, totalBlock1w] = await Promise.all([
+            BlocksRepository_1.default.$blockCount(null, '24h'),
+            BlocksRepository_1.default.$blockCount(null, '3d'),
+            BlocksRepository_1.default.$blockCount(null, '1w'),
+        ]);
+        const [lastEstimatedHashrate, lastEstimatedHashrate3d, lastEstimatedHashrate1w] = await Promise.all([
+            this.$getEstimatedHashrate(totalBlock24h),
+            this.$getEstimatedHashrate(totalBlock3d),
+            this.$getEstimatedHashrate(totalBlock1w),
+        ]);
+        return { lastEstimatedHashrate, lastEstimatedHashrate3d, lastEstimatedHashrate1w };
+    }
+    /** @asyncSafe */
+    invalidatePoolsHistoricalHashrateCache() {
+        return this.poolsHistoricalHashrateCache.$invalidate();
+    }
+    async $getPoolsHistoricalHashrate(interval) {
+        try {
+            const cachedResult = await this.poolsHistoricalHashrateCache.$get(interval && common_1.Common.getSqlInterval(interval) ? interval : 'all');
+            return cachedResult;
+        }
+        catch (e) {
+            logger_1.default.err(`Failed to get historical hashrate. Reason: ` + (e instanceof Error ? e.message : e));
+            throw e;
+        }
+    }
+    /** @asyncUnsafe */
+    async $queryAllPoolsHashrate() {
+        const bounds = await this.$getIntervalBounds();
+        // querying without a time filter returns a superset of every interval, so one round trip
+        // covers all of them. Each interval is then just the rows inside its window.
+        const allHashrates = await HashratesRepository_1.default.$getPoolsWeeklyHashrate(null);
+        const hashratesByInterval = {};
+        for (const interval of PoolsRepository_1.POOLS_STATS_INTERVALS) {
+            const from = bounds.from[interval];
+            hashratesByInterval[interval] = from === undefined
+                ? allHashrates
+                : allHashrates.filter((hashrate) => hashrate.timestamp >= from && hashrate.timestamp <= bounds.until);
+        }
+        return hashratesByInterval;
+    }
+    /**
+     * Start of each interval window, as unix timestamps against a single NOW().
+     * Resolved by the database rather than in JS because DATE_SUB clamps month and year
+     * arithmetic to the last valid day of the month, and JS date math overflows instead.
+     *
+     * @asyncUnsafe
+     */
+    async $getIntervalBounds() {
+        const intervals = PoolsRepository_1.POOLS_STATS_INTERVALS.filter((interval) => common_1.Common.getSqlInterval(interval) !== null);
+        const columns = intervals.map((interval) => `UNIX_TIMESTAMP(DATE_SUB(NOW(), INTERVAL ${common_1.Common.getSqlInterval(interval)})) AS \`${interval}\``);
+        const [rows] = await database_1.default.query(`SELECT UNIX_TIMESTAMP(NOW()) AS \`until\`, ${columns.join(', ')}`);
+        const from = {};
+        for (const interval of intervals) {
+            from[interval] = Number(rows[0][interval]);
+        }
+        return { until: Number(rows[0].until), from };
     }
     /**
      * Get all mining pool stats for a pool
@@ -263,6 +343,7 @@ class Mining {
             }
             this.lastWeeklyHashrateIndexingDate = new Date().getUTCDate();
             if (newlyIndexed > 0) {
+                void this.invalidatePoolsHistoricalHashrateCache();
                 logger_1.default.info(`Weekly mining pools hashrates indexing completed: indexed ${newlyIndexed} weeks`, logger_1.default.tags.mining);
             }
             else {

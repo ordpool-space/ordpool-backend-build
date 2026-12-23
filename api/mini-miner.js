@@ -58,8 +58,8 @@ function convertToGraphTx(tx, spendMap) {
             base: tx.fee || 0,
             ancestor: tx.fee || 0,
         },
-        depends: tx.vin.map(vin => vin.txid).filter(depend => depend),
-        spentby: spendMap ? tx.vout.map((vout, index) => { const spend = spendMap.get(`${tx.txid}:${index}`); return (spend?.['txid'] || spend); }).filter(spent => spent) : [],
+        depends: Array.from(new Set(tx.vin.map(vin => vin.txid).filter(depend => depend))),
+        spentby: spendMap ? Array.from(new Set(tx.vout.map((vout, index) => { const spend = spendMap.get(`${tx.txid}:${index}`); return (spend?.['txid'] || spend); }).filter(spent => spent))) : [],
         ancestorcount: 1,
         ancestorsize: Math.max(tx.sigops * 5, Math.ceil(tx.weight / 4)),
         ancestors: new Map(),
@@ -74,6 +74,7 @@ exports.convertToGraphTx = convertToGraphTx;
  */
 function expandRelativesGraph(mempool, ancestors, spendMap) {
     const relatives = new Map();
+    const converted = new Set();
     const stack = Array.from(ancestors.values());
     while (stack.length > 0) {
         if (relatives.size > MAX_RELATIVE_GRAPH_SIZE) {
@@ -85,7 +86,7 @@ function expandRelativesGraph(mempool, ancestors, spendMap) {
         }
         relatives.set(nextTx.txid, nextTx);
         for (const relativeTxid of [...nextTx.depends, ...nextTx.spentby]) {
-            if (relatives.has(relativeTxid)) {
+            if (relatives.has(relativeTxid) || converted.has(relativeTxid)) {
                 // already processed this tx
                 continue;
             }
@@ -93,6 +94,7 @@ function expandRelativesGraph(mempool, ancestors, spendMap) {
             if (!ancestorTx && relativeTxid in mempool) {
                 const mempoolTx = mempool[relativeTxid];
                 ancestorTx = convertToGraphTx(mempoolTx, spendMap);
+                converted.add(relativeTxid);
             }
             if (ancestorTx) {
                 stack.push(ancestorTx);

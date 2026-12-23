@@ -9,21 +9,18 @@ const rbf_cache_1 = __importDefault(require("./rbf-cache"));
 const transaction_utils_1 = __importDefault(require("./transaction-utils"));
 const PROPAGATION_MARGIN = 180; // in seconds, time since a transaction is first seen after which it is assumed to have propagated to all miners
 class Audit {
-    auditBlock(height, transactions, projectedBlocks, mempool) {
+    auditBlock(transactions, projectedBlocks, mempool, poolAccelerated) {
         if (!projectedBlocks?.[0]?.transactionIds || !mempool) {
             return { unseen: [], censored: [], added: [], prioritized: [], fresh: [], sigop: [], fullrbf: [], accelerated: [], matchRate: 100, similarity: 1 };
         }
         const matches = []; // present in both mined block and template
         const added = []; // present in mined block, not in template
         const unseen = []; // present in the mined block, not in our mempool
-        let prioritized = []; // higher in the block than would be expected by in-band feerate alone
-        let deprioritized = []; // lower in the block than would be expected by in-band feerate alone
         const fresh = []; // missing, but firstSeen or lastBoosted within PROPAGATION_MARGIN
         const rbf = []; // either missing or present, and either part of a full-rbf replacement, or a conflict with the mined block
         const accelerated = []; // prioritized by the mempool accelerator
         const isCensored = {}; // missing, without excuse
         const isDisplaced = {};
-        const isAccelerated = {};
         let displacedWeight = 0;
         let matchedWeight = 0;
         let projectedWeight = 0;
@@ -32,9 +29,8 @@ class Audit {
         const now = Math.round((Date.now() / 1000));
         for (const tx of transactions) {
             inBlock[tx.txid] = tx;
-            if (mempool[tx.txid] && mempool[tx.txid].acceleration) {
+            if (mempool[tx.txid] && poolAccelerated.has(tx.txid)) {
                 accelerated.push(tx.txid);
-                isAccelerated[tx.txid] = true;
             }
         }
         // coinbase is always expected
@@ -138,7 +134,8 @@ class Audit {
             }
             totalWeight += tx.weight;
         }
-        ({ prioritized, deprioritized } = transaction_utils_1.default.identifyPrioritizedTransactions(transactions, 'effectiveFeePerVsize'));
+        // higher in the block than would be expected by in-band feerate alone
+        const { prioritized } = transaction_utils_1.default.identifyPrioritizedTransactions(transactions, 'effectiveFeePerVsize');
         // transactions missing from near the end of our template are probably not being censored
         let overflowWeightRemaining = overflowWeight - (config_1.default.MEMPOOL.BLOCK_WEIGHT_UNITS - totalWeight);
         let maxOverflowRate = 0;
@@ -192,6 +189,23 @@ class Audit {
             matchRate,
             similarity,
         };
+    }
+    // the mempool `acceleration` flag ignores which pools accepted the acceleration, so derive it per pool
+    getPoolAcceleratedTxids(mempool, accelerations, poolId) {
+        const txids = new Set();
+        for (const acceleration of Object.values(accelerations)) {
+            const tx = mempool[acceleration.txid];
+            if (!tx || !acceleration.pools?.includes(poolId)) {
+                continue;
+            }
+            txids.add(tx.txid);
+            for (const ancestor of tx.ancestors || []) {
+                if (mempool[ancestor.txid]) {
+                    txids.add(ancestor.txid);
+                }
+            }
+        }
+        return txids;
     }
 }
 exports.default = new Audit();

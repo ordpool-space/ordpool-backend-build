@@ -114,7 +114,7 @@ class WalletApi {
             try {
                 // update list of active wallets
                 this.lastSync = Date.now();
-                const response = await axios_1.default.get(config_1.default.MEMPOOL_SERVICES.API + `/wallets`);
+                const response = await axios_1.default.get(config_1.default.MEMPOOL_SERVICES.API + `/wallets`, { timeout: 10000 });
                 const walletList = response.data;
                 if (walletList) {
                     // create a quick lookup dictionary of active wallets
@@ -132,9 +132,6 @@ class WalletApi {
                         }
                     }
                 }
-                // update list of treasuries
-                const treasuriesResponse = await axios_1.default.get(config_1.default.MEMPOOL_SERVICES.API + `/treasuries`);
-                this.treasuries = treasuriesResponse.data || [];
             }
             catch (e) {
                 logger_1.default.err(`Error updating active wallets: ${(e instanceof Error ? e.message : e)}`);
@@ -142,7 +139,7 @@ class WalletApi {
             try {
                 // update list of active treasuries
                 this.lastSync = Date.now();
-                const response = await axios_1.default.get(config_1.default.MEMPOOL_SERVICES.API + `/treasuries`);
+                const response = await axios_1.default.get(config_1.default.MEMPOOL_SERVICES.API + `/treasuries`, { timeout: 10000 });
                 const treasuries = response.data;
                 if (treasuries) {
                     this.treasuries = treasuries;
@@ -164,7 +161,7 @@ class WalletApi {
             const wallet = this.wallets[walletKey];
             if (wallet.lastPoll < (Date.now() - POLL_FREQUENCY)) {
                 try {
-                    const response = await axios_1.default.get(config_1.default.MEMPOOL_SERVICES.API + `/wallets/${wallet.name}`);
+                    const response = await axios_1.default.get(config_1.default.MEMPOOL_SERVICES.API + `/wallets/${wallet.name}`, { timeout: 10000 });
                     const addresses = response.data;
                     const addressList = Object.values(addresses);
                     // sync all current addresses

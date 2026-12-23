@@ -34,7 +34,8 @@ class BitfinexApi {
                 if (priceHistory[time] === undefined) {
                     priceHistory[time] = price_updater_1.default.getEmptyPricesObj();
                 }
-                priceHistory[time][currency] = price[2];
+                // Candles are [time, open, close, high, low, volume]. The open is the price at `time`
+                priceHistory[time][currency] = price[1];
             }
         }
         return priceHistory;

@@ -8,17 +8,6 @@ const database_1 = __importDefault(require("../../database"));
 const nodes_api_1 = __importDefault(require("./nodes.api"));
 const common_1 = require("../common");
 class ChannelsApi {
-    async $getAllChannels() {
-        try {
-            const query = `SELECT * FROM channels`;
-            const [rows] = await database_1.default.query(query);
-            return rows;
-        }
-        catch (e) {
-            logger_1.default.err('$getAllChannels error: ' + (e instanceof Error ? e.message : e));
-            throw e;
-        }
-    }
     async $getAllChannelsGeo(publicKey, style) {
         try {
             let select;
@@ -83,7 +72,7 @@ class ChannelsApi {
     async $searchChannelsById(search) {
         try {
             // restrict search to valid id/short_id prefix formats
-            let searchStripped = search.match(/^[0-9]+[0-9x]*$/)?.[0] || '';
+            let searchStripped = search.match(/^[0-9][0-9x]*$/)?.[0] || '';
             if (!searchStripped.length) {
                 return [];
             }
@@ -216,61 +205,6 @@ class ChannelsApi {
         }
         catch (e) {
             logger_1.default.err('$getChannel error: ' + (e instanceof Error ? e.message : e));
-            throw e;
-        }
-    }
-    async $getChannelsStats() {
-        try {
-            // Feedback from zerofeerouting:
-            // "I would argue > 5000ppm can be ignored. Channels charging more than .5% fee are ignored by CLN for example."
-            const ignoredFeeRateThreshold = 5000;
-            const ignoredBaseFeeThreshold = 5000;
-            // Capacity
-            let query = `SELECT AVG(capacity) AS avgCapacity FROM channels WHERE status = 1 ORDER BY capacity`;
-            const [avgCapacity] = await database_1.default.query(query);
-            query = `SELECT capacity FROM channels WHERE status = 1 ORDER BY capacity`;
-            let [capacity] = await database_1.default.query(query);
-            capacity = capacity.map(capacity => capacity.capacity);
-            const medianCapacity = capacity[Math.floor(capacity.length / 2)];
-            // Fee rates
-            query = `SELECT node1_fee_rate FROM channels WHERE node1_fee_rate < ${ignoredFeeRateThreshold} AND status = 1`;
-            let [feeRates1] = await database_1.default.query(query);
-            feeRates1 = feeRates1.map(rate => rate.node1_fee_rate);
-            query = `SELECT node2_fee_rate FROM channels WHERE node2_fee_rate < ${ignoredFeeRateThreshold} AND status = 1`;
-            let [feeRates2] = await database_1.default.query(query);
-            feeRates2 = feeRates2.map(rate => rate.node2_fee_rate);
-            const feeRates = (feeRates1.concat(feeRates2)).sort((a, b) => a - b);
-            let avgFeeRate = 0;
-            for (const rate of feeRates) {
-                avgFeeRate += rate;
-            }
-            avgFeeRate /= feeRates.length;
-            const medianFeeRate = feeRates[Math.floor(feeRates.length / 2)];
-            // Base fees
-            query = `SELECT node1_base_fee_mtokens FROM channels WHERE node1_base_fee_mtokens < ${ignoredBaseFeeThreshold} AND status = 1`;
-            let [baseFees1] = await database_1.default.query(query);
-            baseFees1 = baseFees1.map(rate => rate.node1_base_fee_mtokens);
-            query = `SELECT node2_base_fee_mtokens FROM channels WHERE node2_base_fee_mtokens < ${ignoredBaseFeeThreshold} AND status = 1`;
-            let [baseFees2] = await database_1.default.query(query);
-            baseFees2 = baseFees2.map(rate => rate.node2_base_fee_mtokens);
-            const baseFees = (baseFees1.concat(baseFees2)).sort((a, b) => a - b);
-            let avgBaseFee = 0;
-            for (const fee of baseFees) {
-                avgBaseFee += fee;
-            }
-            avgBaseFee /= baseFees.length;
-            const medianBaseFee = feeRates[Math.floor(baseFees.length / 2)];
-            return {
-                avgCapacity: parseInt(avgCapacity[0].avgCapacity, 10),
-                avgFeeRate: avgFeeRate,
-                avgBaseFee: avgBaseFee,
-                medianCapacity: medianCapacity,
-                medianFeeRate: medianFeeRate,
-                medianBaseFee: medianBaseFee,
-            };
-        }
-        catch (e) {
-            logger_1.default.err(`Cannot calculate channels statistics. Reason: ${e instanceof Error ? e.message : e}`);
             throw e;
         }
     }
@@ -502,6 +436,9 @@ class ChannelsApi {
             // Closed channels only
             if (status === 'closed') {
                 statusQuery = '= 2';
+            }
+            else if (status === 'active') {
+                statusQuery = '= 1';
             }
             const query = `
         SELECT COUNT(*) AS count

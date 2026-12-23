@@ -144,12 +144,11 @@ class CpfpRepository {
           WHERE height >= ?
         `, [height]);
             if (rows?.length) {
+                const txids = [];
                 for (const clusterToDelete of rows) {
-                    const txids = this.extractTxids(clusterToDelete);
-                    for (const txid of txids) {
-                        await TransactionRepository_1.default.$removeTransaction(txid);
-                    }
+                    txids.push(...this.extractTxids(clusterToDelete));
                 }
+                await TransactionRepository_1.default.$removeTransactions(txids);
             }
             await database_1.default.query(`
           DELETE from compact_cpfp_clusters
@@ -169,12 +168,11 @@ class CpfpRepository {
           WHERE height = ?
         `, [height]);
             if (rows?.length) {
+                const txids = [];
                 for (const clusterToDelete of rows) {
-                    const txids = this.extractTxids(clusterToDelete);
-                    for (const txid of txids) {
-                        await TransactionRepository_1.default.$removeTransaction(txid);
-                    }
+                    txids.push(...this.extractTxids(clusterToDelete));
                 }
+                await TransactionRepository_1.default.$removeTransactions(txids);
             }
             await database_1.default.query(`
           DELETE from compact_cpfp_clusters

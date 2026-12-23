@@ -3,18 +3,21 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.POOLS_STATS_INTERVALS = void 0;
 const common_1 = require("../api/common");
 const pools_parser_1 = __importDefault(require("../api/pools-parser"));
 const config_1 = __importDefault(require("../config"));
 const database_1 = __importDefault(require("../database"));
 const logger_1 = __importDefault(require("../logger"));
+// Intervals the pools stats cache is built for. 'all' has no time filter; the rest resolve via Common.getSqlInterval
+exports.POOLS_STATS_INTERVALS = ['24h', '3d', '1w', '1m', '3m', '6m', '1y', '2y', '3y', '4y', 'all'];
 class PoolsRepository {
     /**
      * Get all pools tagging info
      * @asyncUnsafe
      */
-    async $getPools() {
-        const [rows] = await database_1.default.query('SELECT id, unique_id as uniqueId, name, addresses, regexes, slug FROM pools');
+    async $getPools(connection) {
+        const [rows] = await database_1.default.query('SELECT id, unique_id as uniqueId, name, addresses, regexes, slug FROM pools', undefined, 'debug', connection);
         return rows;
     }
     /**
@@ -47,6 +50,7 @@ class PoolsRepository {
         let query = `
       SELECT
         COUNT(blocks.height) As blockCount,
+          COUNT(CASE WHEN blocks.tx_count = 1 THEN 1 END) AS emptyBlocks,
           pool_id AS poolId,
           pools.name AS name,
           pools.link AS link,
@@ -56,8 +60,6 @@ class PoolsRepository {
           unique_id as poolUniqueId
       FROM blocks${forceIndex}
       JOIN pools on pools.id = pool_id
-      /* HACK -- Ordpool: blocks_audits is keyed by hash; an audited stale block at the same height doubled the row
-      LEFT JOIN blocks_audits ON blocks_audits.height = blocks.height */
       LEFT JOIN blocks_audits ON blocks_audits.hash = blocks.hash
       WHERE blocks.stale = 0
     `;
@@ -72,6 +74,66 @@ class PoolsRepository {
         }
         catch (e) {
             logger_1.default.err(`Cannot generate pools stats. Reason: ` + (e instanceof Error ? e.message : e));
+            throw e;
+        }
+    }
+    /** @asyncUnsafe */
+    async $getPoolsInfoPerInterval() {
+        const feeDelta = `(CAST(blocks.fees as SIGNED) - CAST(blocks_audits.expected_fees as SIGNED)) / NULLIF(CAST(blocks_audits.expected_fees as SIGNED), 0)`;
+        const columns = exports.POOLS_STATS_INTERVALS.map((label) => {
+            const sql = common_1.Common.getSqlInterval(label);
+            const inWindow = sql ? `blocks.blockTimestamp BETWEEN DATE_SUB(NOW(), INTERVAL ${sql}) AND NOW()` : '1';
+            return `
+        COUNT(CASE WHEN ${inWindow} THEN blocks.height END) AS \`blockCount_${label}\`,
+        COUNT(CASE WHEN ${inWindow} AND blocks.tx_count = 1 THEN 1 END) AS \`emptyBlocks_${label}\`,
+        AVG(CASE WHEN ${inWindow} THEN blocks_audits.match_rate END) AS \`avgMatchRate_${label}\`,
+        AVG(CASE WHEN ${inWindow} THEN ${feeDelta} END) AS \`avgFeeDelta_${label}\``;
+        }).join(',');
+        const query = `SELECT
+        pool_id AS poolId,
+        pools.name AS name,
+        pools.link AS link,
+        pools.slug AS slug,
+        pools.unique_id AS poolUniqueId,
+        ${columns}
+      FROM blocks
+      JOIN pools on pools.id = pool_id
+      LEFT JOIN blocks_audits ON blocks_audits.hash = blocks.hash
+      WHERE blocks.stale = 0
+      GROUP BY pool_id`;
+        try {
+            const [rows] = await database_1.default.query(query);
+            // every interval needs an array even with no rows, or callers iterate undefined
+            const result = {};
+            for (const label of exports.POOLS_STATS_INTERVALS) {
+                result[label] = [];
+            }
+            for (const row of rows) {
+                for (const label of exports.POOLS_STATS_INTERVALS) {
+                    const blockCount = row[`blockCount_${label}`];
+                    if (blockCount > 0) {
+                        result[label].push({
+                            poolId: row.poolId,
+                            name: row.name,
+                            link: row.link,
+                            slug: row.slug,
+                            poolUniqueId: row.poolUniqueId,
+                            blockCount: blockCount,
+                            emptyBlocks: row[`emptyBlocks_${label}`],
+                            avgMatchRate: row[`avgMatchRate_${label}`],
+                            avgFeeDelta: row[`avgFeeDelta_${label}`],
+                        });
+                    }
+                }
+            }
+            // rank is assigned from this order, and unique_id breaks ties so it stays stable across rebuilds
+            for (const pools of Object.values(result)) {
+                pools.sort((a, b) => b.blockCount - a.blockCount || a.poolUniqueId - b.poolUniqueId);
+            }
+            return result;
+        }
+        catch (e) {
+            logger_1.default.err(`Cannot generate pools stats per interval. Reason: ` + (e instanceof Error ? e.message : e));
             throw e;
         }
     }
@@ -158,16 +220,17 @@ class PoolsRepository {
      * Insert a new mining pool in the database
      *
      * @param pool
-     * @asyncSafe
+     * @asyncUnsafe
      */
-    async $insertNewMiningPool(pool, slug) {
+    async $insertNewMiningPool(pool, slug, connection) {
         try {
             await database_1.default.query(`
         INSERT INTO pools
-        SET name = ?, link = ?, addresses = ?, regexes = ?, slug = ?, unique_id = ?`, [pool.name, pool.link, JSON.stringify(pool.addresses), JSON.stringify(pool.regexes), slug, pool.id]);
+        SET name = ?, link = ?, addresses = ?, regexes = ?, slug = ?, unique_id = ?`, [pool.name, pool.link, JSON.stringify(pool.addresses), JSON.stringify(pool.regexes), slug, pool.id], 'debug', connection);
         }
         catch (e) {
             logger_1.default.err(`Cannot insert new mining pool into db. Reason: ` + (e instanceof Error ? e.message : e));
+            throw e;
         }
     }
     /**
@@ -176,17 +239,18 @@ class PoolsRepository {
      * @param dbId
      * @param newSlug
      * @param newName
-     * @asyncSafe
+     * @asyncUnsafe
      */
-    async $renameMiningPool(dbId, newSlug, newName) {
+    async $renameMiningPool(dbId, newSlug, newName, connection) {
         try {
             await database_1.default.query(`
         UPDATE pools
         SET slug = ?, name = ?
-        WHERE id = ?`, [newSlug, newName, dbId]);
+        WHERE id = ?`, [newSlug, newName, dbId], 'debug', connection);
         }
         catch (e) {
             logger_1.default.err(`Cannot rename mining pool id ${dbId}. Reason: ` + (e instanceof Error ? e.message : e));
+            throw e;
         }
     }
     /**
@@ -194,17 +258,18 @@ class PoolsRepository {
      *
      * @param dbId
      * @param newLink
-     * @asyncSafe
+     * @asyncUnsafe
      */
-    async $updateMiningPoolLink(dbId, newLink) {
+    async $updateMiningPoolLink(dbId, newLink, connection) {
         try {
             await database_1.default.query(`
         UPDATE pools
         SET link = ?
-        WHERE id = ?`, [newLink, dbId]);
+        WHERE id = ?`, [newLink, dbId], 'debug', connection);
         }
         catch (e) {
             logger_1.default.err(`Cannot update link for mining pool id ${dbId}. Reason: ` + (e instanceof Error ? e.message : e));
+            throw e;
         }
     }
     /**
@@ -213,17 +278,18 @@ class PoolsRepository {
      * @param dbId
      * @param addresses
      * @param regexes
-     * @asyncSafe
+     * @asyncUnsafe
      */
-    async $updateMiningPoolTags(dbId, addresses, regexes) {
+    async $updateMiningPoolTags(dbId, addresses, regexes, connection) {
         try {
             await database_1.default.query(`
         UPDATE pools
         SET addresses = ?, regexes = ?
-        WHERE id = ?`, [JSON.stringify(addresses), JSON.stringify(regexes), dbId]);
+        WHERE id = ?`, [JSON.stringify(addresses), JSON.stringify(regexes), dbId], 'debug', connection);
         }
         catch (e) {
             logger_1.default.err(`Cannot update mining pool id ${dbId}. Reason: ` + (e instanceof Error ? e.message : e));
+            throw e;
         }
     }
 }

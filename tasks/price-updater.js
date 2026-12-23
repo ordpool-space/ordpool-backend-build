@@ -257,12 +257,11 @@ class PriceUpdater {
         if (config_1.default.DATABASE.ENABLED === true && this.cyclePosition === 0) {
             // Save everything in db
             try {
-                const p = 60 * 60 * 1000; // milliseconds in an hour
-                const nowRounded = new Date(Math.round(new Date().getTime() / p) * p); // https://stackoverflow.com/a/28037042
-                await PricesRepository_1.default.$savePrices(nowRounded.getTime() / 1000, this.latestPrices);
+                const now = Math.floor(new Date().getTime() / 1000);
+                await PricesRepository_1.default.$savePrices(now - now % 3600, this.latestPrices);
             }
             catch (e) {
-                logger_1.default.err(`Cannot save latest prices into db. Trying again in 5 minutes. Reason: ${(e instanceof Error ? e.message : e)}`);
+                logger_1.default.err(`Cannot save latest prices into db. The next historical backfill will fill this hour. Reason: ${(e instanceof Error ? e.message : e)}`);
             }
         }
         this.latestPrices.time = Math.round(new Date().getTime() / 1000);
@@ -290,11 +289,11 @@ class PriceUpdater {
     async $insertHistoricalPrices() {
         const existingPriceTimes = await PricesRepository_1.default.$getPricesTimes();
         // Insert MtGox weekly prices
-        const pricesJson = JSON.parse(fs.readFileSync(path_1.default.join(__dirname, 'mtgox-weekly.json')).toString());
+        const pricesJson = JSON.parse(fs.readFileSync(path_1.default.join(__dirname, 'price-feeds/mtgox-weekly.json')).toString());
         const prices = this.getEmptyPricesObj();
         let insertedCount = 0;
         for (const price of pricesJson) {
-            if (existingPriceTimes.includes(price['ct'])) {
+            if (existingPriceTimes.has(price['ct'])) {
                 continue;
             }
             // From 1380758400 we will use Kraken price as it follows closely MtGox, but was not affected as much
@@ -344,7 +343,7 @@ class PriceUpdater {
         const grouped = {};
         for (const historicalEntry of historicalPrices) {
             for (const time in historicalEntry) {
-                if (existingPriceTimes.includes(parseInt(time, 10))) {
+                if (existingPriceTimes.has(parseInt(time, 10))) {
                     continue;
                 }
                 if (grouped[time] === undefined) {

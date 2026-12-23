@@ -90,6 +90,8 @@ exports.MAX_PRICES = {
     TRY: 10000000000,
     ZAR: 10000000000,
 };
+const MAIN_CURRENCIES = ['USD', 'EUR', 'GBP', 'CAD', 'CHF', 'AUD', 'JPY'];
+const ADDITIONAL_CURRENCIES = ['BGN', 'BRL', 'CNY', 'CZK', 'DKK', 'HKD', 'HRK', 'HUF', 'IDR', 'ILS', 'INR', 'ISK', 'KRW', 'MXN', 'MYR', 'NOK', 'NZD', 'PHP', 'PLN', 'RON', 'RUB', 'SEK', 'SGD', 'THB', 'TRY', 'ZAR'];
 class PricesRepository {
     async $savePrices(time, prices) {
         if (prices.USD === -1) {
@@ -141,15 +143,31 @@ class PricesRepository {
             throw e;
         }
     }
-    /** @asyncUnsafe */
-    async $getOldestPriceTime() {
-        const [oldestRow] = await database_1.default.query(`
-      SELECT UNIX_TIMESTAMP(time) AS time
-      FROM prices
-      ORDER BY time
-      LIMIT 1
-    `);
-        return oldestRow[0] ? oldestRow[0].time : 0;
+    /**
+     * Overwrite some of the 7 main currencies in one row. When USD changes, the currencies
+     * derived from the old USD price (all additional currencies, plus the main currencies listed
+     * in `derivedMainCurrencies`) are reset to -1 so that the price updater derives them again
+     */
+    async $updateMainCurrencyPrices(time, prices, derivedMainCurrencies = []) {
+        const currencies = Object.keys(prices).filter(currency => MAIN_CURRENCIES.includes(currency));
+        if (currencies.length === 0) {
+            return;
+        }
+        const assignments = currencies.map(currency => `${currency} = ?`);
+        if (currencies.includes('USD')) {
+            const derived = derivedMainCurrencies.filter(currency => MAIN_CURRENCIES.includes(currency) && !currencies.includes(currency));
+            assignments.push(...derived.concat(ADDITIONAL_CURRENCIES).map(currency => `${currency} = -1`));
+        }
+        try {
+            await database_1.default.query(`
+        UPDATE prices
+        SET ${assignments.join(', ')}
+        WHERE time = FROM_UNIXTIME(?)`, [...currencies.map(currency => prices[currency]), time]);
+        }
+        catch (e) {
+            logger_1.default.err(`Cannot update prices in db. Reason: ` + (e instanceof Error ? e.message : e));
+            throw e;
+        }
     }
     /** @asyncUnsafe */
     async $getLatestPriceId() {
@@ -178,9 +196,25 @@ class PricesRepository {
       ORDER BY time
     `);
         if (!Array.isArray(times)) {
-            return [];
+            return new Set();
         }
-        return times.map(time => time.time);
+        return new Set(times.map(time => time.time));
+    }
+    /** @asyncUnsafe */
+    async $getMainCurrencyPrices() {
+        const [rows] = await database_1.default.query(`
+      SELECT UNIX_TIMESTAMP(time) AS time, USD, EUR, GBP, CAD, CHF, AUD, JPY
+      FROM prices
+      WHERE USD != -1
+    `);
+        const prices = new Map();
+        if (!Array.isArray(rows)) {
+            return prices;
+        }
+        for (const row of rows) {
+            prices.set(row.time, row);
+        }
+        return prices;
     }
     /** @asyncUnsafe */
     async $getPricesTimesWithMissingFields() {

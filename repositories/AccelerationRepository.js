@@ -45,38 +45,6 @@ class AccelerationRepository {
             // We don't throw, not a critical issue if we miss some accelerations
         }
     }
-    /** @asyncSafe */
-    async $getAccelerationInfoForTxid(txid) {
-        try {
-            const [rows] = await database_1.default.query(`
-        SELECT *, UNIX_TIMESTAMP(requested) as requested_timestamp, UNIX_TIMESTAMP(added) as block_timestamp FROM accelerations
-        JOIN pools on pools.unique_id = accelerations.pool
-        WHERE txid = ?
-      `, [txid]);
-            if (rows?.length) {
-                const row = rows[0];
-                return {
-                    txid: row.txid,
-                    height: row.height,
-                    added: row.requested_timestamp || row.block_timestamp,
-                    pool: {
-                        id: row.id,
-                        slug: row.slug,
-                        name: row.name,
-                    },
-                    effective_vsize: row.effective_vsize,
-                    effective_fee: row.effective_fee,
-                    boost_rate: row.boost_rate,
-                    boost_cost: row.boost_cost,
-                };
-            }
-        }
-        catch (e) {
-            logger_1.default.err(`Cannot get acceleration info for txid ${txid}. Reason: ` + (e instanceof Error ? e.message : e));
-            return null;
-        }
-        return null;
-    }
     async $getAccelerationInfo(poolSlug = null, height = null, interval = null) {
         if (!interval || !['24h', '3d', '1w', '1m'].includes(interval)) {
             interval = '1m';
@@ -168,8 +136,8 @@ class AccelerationRepository {
         try {
             const [rows] = await database_1.default.query(query, params);
             return {
-                cost: rows[0]?.total_cost || 0,
-                count: rows[0]?.count || 0,
+                cost: Number(rows[0]?.total_cost) || 0,
+                count: Number(rows[0]?.count) || 0,
             };
         }
         catch (e) {
@@ -358,6 +326,44 @@ class AccelerationRepository {
         catch (e) {
             logger_1.default.err('Cannot delete indexed accelerations. Reason: ' + (e instanceof Error ? e.message : e));
         }
+    }
+    /**
+     * Retrieves transactions IDs between two heights
+     * @asyncSafe */
+    async $getAccelerationsBetween(from, to) {
+        try {
+            const [rows] = await database_1.default.query('SELECT txid FROM accelerations WHERE height > ? AND height <= ?', [from, to]);
+            if (rows.length > 0) {
+                return rows.map((row) => row.txid);
+            }
+        }
+        catch (e) {
+            logger_1.default.err(`Failed to get accelerations between #${from} and #${to}. Reason: ` + (e instanceof Error ? e.message : e));
+        }
+        return [];
+    }
+    /** @asyncSafe */
+    async $getAccelerationCountsPerBucket(bucketSize, from, to) {
+        try {
+            const [rows] = await database_1.default.query(`
+        SELECT FLOOR(height / ?) * ? AS startHeight, 
+        COUNT(*) AS count
+        FROM accelerations
+        WHERE height > ? AND height <= ?
+        GROUP BY startHeight
+        `, [bucketSize, bucketSize, from, to]);
+            const counts = {};
+            if (rows.length > 0) {
+                for (const row of rows) {
+                    counts[row.startHeight] = row.count;
+                }
+                return counts;
+            }
+        }
+        catch (e) {
+            logger_1.default.err(`Failed to get acceleration counts per ${bucketSize} blocks. Reason: ` + (e instanceof Error ? e.message : e));
+        }
+        return {};
     }
 }
 exports.default = new AccelerationRepository();

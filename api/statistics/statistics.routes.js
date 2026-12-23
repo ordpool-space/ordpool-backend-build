@@ -24,7 +24,6 @@ class StatisticsRoutes {
     async $getStatisticsByTime(time, req, res) {
         res.header('Pragma', 'public');
         res.header('Cache-control', 'public');
-        res.setHeader('Expires', new Date(Date.now() + 1000 * 300).toUTCString());
         try {
             let result;
             switch (time) {
@@ -63,6 +62,9 @@ class StatisticsRoutes {
                     result = await statistics_api_1.default.$list2H();
                     res.setHeader('Expires', new Date(Date.now() + 1000 * 30).toUTCString());
                     break;
+            }
+            if (!res.hasHeader('Expires')) {
+                res.setHeader('Expires', new Date(Date.now() + 1000 * 300).toUTCString());
             }
             res.json(result);
         }

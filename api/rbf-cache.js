@@ -40,36 +40,46 @@ class RbfCache {
     cacheQueue = [];
     evictionCount = 0;
     staleCount = 0;
+    revision = 0;
     constructor() {
         setInterval(this.cleanup.bind(this), 1000 * 60 * 10);
     }
     /**
      * Low level cache operations
      */
+    // The queue is only ever drained by updateCache(), which only runs with Redis
+    // enabled; without Redis every event would be retained for the process lifetime.
+    queueCacheEvent(event) {
+        if (config_1.default.REDIS.ENABLED) {
+            this.cacheQueue.push(event);
+        }
+    }
     addTx(txid, tx) {
         this.txs.set(txid, tx);
-        this.cacheQueue.push({ op: CacheOp.Add, type: 'tx', txid });
+        this.queueCacheEvent({ op: CacheOp.Add, type: 'tx', txid });
     }
     addTree(txid, tree) {
         this.rbfTrees.set(txid, tree);
         this.dirtyTrees.add(txid);
-        this.cacheQueue.push({ op: CacheOp.Add, type: 'tree', txid });
+        this.revision++;
+        this.queueCacheEvent({ op: CacheOp.Add, type: 'tree', txid });
     }
     addExpiration(txid, expiry) {
         this.expiring.set(txid, expiry);
-        this.cacheQueue.push({ op: CacheOp.Add, type: 'exp', txid, value: expiry });
+        this.queueCacheEvent({ op: CacheOp.Add, type: 'exp', txid, value: expiry });
     }
     removeTx(txid) {
         this.txs.delete(txid);
-        this.cacheQueue.push({ op: CacheOp.Remove, type: 'tx', txid });
+        this.queueCacheEvent({ op: CacheOp.Remove, type: 'tx', txid });
     }
     removeTree(txid) {
         this.rbfTrees.delete(txid);
-        this.cacheQueue.push({ op: CacheOp.Remove, type: 'tree', txid });
+        this.revision++;
+        this.queueCacheEvent({ op: CacheOp.Remove, type: 'tree', txid });
     }
     removeExpiration(txid) {
         this.expiring.delete(txid);
-        this.cacheQueue.push({ op: CacheOp.Remove, type: 'exp', txid });
+        this.queueCacheEvent({ op: CacheOp.Remove, type: 'exp', txid });
     }
     /**
      * Basic data structure operations
@@ -149,7 +159,7 @@ class RbfCache {
                 this.setTreeMined(tree, txid);
                 tree.mined = true;
                 this.dirtyTrees.add(treeId);
-                this.cacheQueue.push({ op: CacheOp.Change, type: 'tree', txid: treeId });
+                this.queueCacheEvent({ op: CacheOp.Change, type: 'tree', txid: treeId });
             }
         }
         this.evict(txid);
@@ -189,6 +199,9 @@ class RbfCache {
     }
     getTx(txId) {
         return this.txs.get(txId);
+    }
+    getRevision() {
+        return this.revision;
     }
     getRbfTree(txId) {
         return this.rbfTrees.get(this.treeMap.get(txId) || '');
@@ -298,6 +311,7 @@ class RbfCache {
         return txs;
     }
     setTreeMined(tree, txid) {
+        this.revision++;
         if (tree.tx.txid === txid) {
             tree.tx.mined = true;
         }
@@ -504,7 +518,7 @@ class RbfCache {
             const txs = [];
             for (const txid of txids) {
                 try {
-                    const tx = await bitcoin_api_factory_1.default.$getRawTransaction(txid, true, false);
+                    const tx = await bitcoin_api_factory_1.default.$getRawTransaction(txid);
                     txs.push(tx);
                 }
                 catch (err) {

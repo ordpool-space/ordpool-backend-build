@@ -49,6 +49,7 @@ class DB {
         password: config_1.default.DATABASE.PASSWORD,
         connectionLimit: config_1.default.DATABASE.POOL_SIZE,
         supportBigNumbers: true,
+        jsonStrings: true,
         timezone: '+00:00',
     };
     /** @asyncUnsafe */

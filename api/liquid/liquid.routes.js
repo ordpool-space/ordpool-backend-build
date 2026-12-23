@@ -9,6 +9,7 @@ const elements_parser_1 = __importDefault(require("./elements-parser"));
 const icons_1 = __importDefault(require("./icons"));
 const api_1 = require("../../utils/api");
 const PricesRepository_1 = __importDefault(require("../../repositories/PricesRepository"));
+const PROXY_PATH_SEGMENT_REGEX = /^(?!\.{1,2}$)[^\p{Cc}/?#\\]{1,256}$/u;
 class LiquidRoutes {
     initRoutes(app) {
         app
@@ -66,8 +67,12 @@ class LiquidRoutes {
         }
     }
     async $getAssetGroup(req, res) {
+        if (!PROXY_PATH_SEGMENT_REGEX.test(req.params.id)) {
+            (0, api_1.handleError)(req, res, 400, 'Invalid asset group id');
+            return;
+        }
         try {
-            const response = await axios_1.default.get(`${config_1.default.EXTERNAL_DATA_SERVER.LIQUID_API}/assets/group/${parseInt(req.params.id, 10)}`, { responseType: 'stream', timeout: 10000 });
+            const response = await axios_1.default.get(`${config_1.default.EXTERNAL_DATA_SERVER.LIQUID_API}/assets/group/${encodeURIComponent(req.params.id)}`, { responseType: 'stream', timeout: 10000 });
             response.data.pipe(res);
         }
         catch (e) {
@@ -220,7 +225,12 @@ class LiquidRoutes {
     }
     async $getPegsList(req, res) {
         try {
-            const recentPegs = await elements_parser_1.default.$getPegsList(parseInt(req.params?.count));
+            const count = parseInt(req.params?.count, 10);
+            if (isNaN(count) || count < 0) {
+                (0, api_1.handleError)(req, res, 400, `Parameter 'count' must be a non-negative integer`);
+                return;
+            }
+            const recentPegs = await elements_parser_1.default.$getPegsList(count);
             res.header('Pragma', 'public');
             res.header('Cache-control', 'public');
             res.setHeader('Expires', new Date(Date.now() + 1000 * 30).toUTCString());

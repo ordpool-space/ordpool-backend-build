@@ -38,7 +38,6 @@ const bitcoin_client_1 = __importDefault(require("../api/bitcoin/bitcoin-client"
 const config_1 = __importDefault(require("../config"));
 const chain_tips_1 = __importDefault(require("../api/chain-tips"));
 const blocks_1 = __importDefault(require("../api/blocks"));
-const BlocksAuditsRepository_1 = __importDefault(require("./BlocksAuditsRepository"));
 const transaction_utils_1 = __importDefault(require("../api/transaction-utils"));
 const bitcoin_script_1 = require("../utils/bitcoin-script");
 const pools_updater_1 = __importDefault(require("../tasks/pools-updater"));
@@ -73,6 +72,7 @@ const BLOCK_DB_FIELDS = `
   blocks.coinbase_addresses AS coinbaseAddresses,
   blocks.coinbase_signature AS coinbaseSignature,
   blocks.coinbase_signature_ascii AS coinbaseSignatureAscii,
+  blocks.coinbase_bip_54 AS coinbaseBip54,
   blocks.avg_tx_size AS avgTxSize,
   blocks.total_inputs AS totalInputs,
   blocks.total_outputs AS totalOutputs,
@@ -90,6 +90,15 @@ const BLOCK_DB_FIELDS = `
   blocks.stale
 
   , ${OrdpoolBlocksRepository_1.ORDPOOL_BLOCK_DB_FIELDS}`;
+function auditFields() {
+    return config_1.default.MEMPOOL.AUDIT ? `,
+  blocks_audits.match_rate AS matchRate,
+  blocks_audits.expected_fees AS expectedFees,
+  blocks_audits.expected_weight AS expectedWeight` : '';
+}
+function auditJoin() {
+    return config_1.default.MEMPOOL.AUDIT ? 'LEFT JOIN blocks_audits ON blocks_audits.hash = blocks.hash' : '';
+}
 class BlocksRepository {
     static version = 1;
     /**
@@ -119,7 +128,7 @@ class BlocksRepository {
         total_inputs,       total_outputs,            total_input_amt,   total_output_amt,
         fee_percentiles,    segwit_total_txs,         segwit_total_size, segwit_total_weight,
         median_fee_amt,     coinbase_signature_ascii, definition_hash,   index_version,
-        stale,              first_seen
+        stale,              first_seen,               coinbase_bip_54
       ) VALUE (
         ?, ?, FROM_UNIXTIME(?), ?,
         ?, ?, ?, ?,
@@ -131,7 +140,7 @@ class BlocksRepository {
         ?, ?, ?, ?,
         ?, ?, ?, ?,
         ?, ?, ?, ?,
-        ?, FROM_UNIXTIME(?)
+        ?, FROM_UNIXTIME(?), ?
       )`;
             const poolDbId = await PoolsRepository_1.default.$getPoolByUniqueId(block.extras.pool.id);
             if (!poolDbId) {
@@ -179,7 +188,8 @@ class BlocksRepository {
                 pools_updater_1.default.currentSha,
                 BlocksRepository.version,
                 (block.stale ? 1 : 0),
-                block.extras.firstSeen === null ? 1 : block.extras.firstSeen // Sentinel value 1 indicates that we could not find first seen time
+                block.extras.firstSeen === null ? 1 : block.extras.firstSeen,
+                block.extras.coinbaseBip54 ?? null
             ];
             await database_1.default.query(query, params, 'silent');
         }
@@ -291,34 +301,6 @@ class BlocksRepository {
         }
     }
     /**
-     * Get empty blocks for one or all pools
-     * @asyncSafe
-     */
-    async $countEmptyBlocks(poolId, interval = null) {
-        interval = common_1.Common.getSqlInterval(interval);
-        const params = [];
-        let query = `SELECT count(height) as count, pools.id as poolId
-      FROM blocks
-      JOIN pools on pools.id = blocks.pool_id
-      WHERE tx_count = 1 AND stale = 0`;
-        if (poolId) {
-            query += ` AND pool_id = ?`;
-            params.push(poolId);
-        }
-        if (interval) {
-            query += ` AND blockTimestamp BETWEEN DATE_SUB(NOW(), INTERVAL ${interval}) AND NOW()`;
-        }
-        query += ` GROUP by pools.id`;
-        try {
-            const [rows] = await database_1.default.query(query, params);
-            return rows;
-        }
-        catch (e) {
-            logger_1.default.err('Cannot count empty blocks. Reason: ' + (e instanceof Error ? e.message : e));
-            throw e;
-        }
-    }
-    /**
      * Return most recent block height
      * @asyncSafe
      */
@@ -339,15 +321,27 @@ class BlocksRepository {
     async $blockCount(poolId, interval = null) {
         interval = common_1.Common.getSqlInterval(interval);
         const params = [];
-        let query = `SELECT count(height) as blockCount
-      FROM blocks 
-      WHERE stale = 0`;
-        if (poolId) {
-            query += ` AND pool_id = ?`;
-            params.push(poolId);
+        let query;
+        if (!poolId && !interval) {
+            // optimized query to get full indexed block count
+            query = `SELECT CAST(COALESCE(MAX(height) - MIN(height) + 1, 0) AS SIGNED) as blockCount FROM blocks`;
         }
-        if (interval) {
-            query += ` AND blockTimestamp BETWEEN DATE_SUB(NOW(), INTERVAL ${interval}) AND NOW()`;
+        else if (!poolId) {
+            // optimized query for indexed count within an interval
+            query = `SELECT GREATEST(0, COALESCE(
+        CAST((SELECT height FROM blocks WHERE stale = 0 AND blockTimestamp <= NOW() ORDER BY blockTimestamp DESC LIMIT 1) AS SIGNED) -
+        CAST((SELECT height FROM blocks WHERE stale = 0 AND blockTimestamp >= DATE_SUB(NOW(), INTERVAL ${interval}) ORDER BY blockTimestamp ASC LIMIT 1) AS SIGNED) + 1
+      , 0)) as blockCount`;
+        }
+        else {
+            // for specific pools, we do still have to actually count the blocks
+            query = `SELECT count(*) as blockCount
+        FROM blocks
+        WHERE stale = 0 AND pool_id = ?`;
+            params.push(poolId);
+            if (interval) {
+                query += ` AND blockTimestamp BETWEEN DATE_SUB(NOW(), INTERVAL ${interval}) AND NOW()`;
+            }
         }
         try {
             const [rows] = await database_1.default.query(query, params);
@@ -457,28 +451,6 @@ class BlocksRepository {
         }
     }
     /**
-     * Get the oldest indexed block
-     * @asyncSafe
-     */
-    async $oldestBlockTimestamp() {
-        const query = `SELECT UNIX_TIMESTAMP(blockTimestamp) as blockTimestamp
-      FROM blocks
-      WHERE stale = 0
-      ORDER BY height
-      LIMIT 1;`;
-        try {
-            const [rows] = await database_1.default.query(query);
-            if (rows.length <= 0) {
-                return -1;
-            }
-            return rows[0].blockTimestamp;
-        }
-        catch (e) {
-            logger_1.default.err('Cannot get oldest indexed block timestamp. Reason: ' + (e instanceof Error ? e.message : e));
-            throw e;
-        }
-    }
-    /**
      * Get blocks mined by a specific mining pool
      * @asyncSafe
      */
@@ -489,20 +461,20 @@ class BlocksRepository {
         }
         const params = [];
         let query = `
-      SELECT ${BLOCK_DB_FIELDS}, ${OrdpoolBlocksRepository_1.ORDPOOL_ACTIVITY_DB_FIELDS} -- HACK -- Ordpool activity lists
+      SELECT ${BLOCK_DB_FIELDS}${auditFields()}, ${OrdpoolBlocksRepository_1.ORDPOOL_ACTIVITY_DB_FIELDS} -- HACK -- Ordpool activity lists
       FROM blocks
       JOIN pools ON blocks.pool_id = pools.id
 
       -- HACK -- Ordpool Stats
       LEFT JOIN ordpool_stats ON blocks.hash = ordpool_stats.hash
-
+      ${auditJoin()}
       WHERE pool_id = ? AND stale = 0`;
         params.push(pool.id);
         if (startHeight !== undefined) {
-            query += ` AND height < ?`;
+            query += ` AND blocks.height < ?`;
             params.push(startHeight);
         }
-        query += ` ORDER BY height DESC
+        query += ` ORDER BY blocks.height DESC
       LIMIT 100`;
         try {
             const [rows] = await database_1.default.query(query, params);
@@ -527,13 +499,13 @@ class BlocksRepository {
     async $getBlockByHeight(height, ordpoolActivity = true) {
         try {
             const [rows] = await database_1.default.query(`
-        SELECT ${BLOCK_DB_FIELDS}${ordpoolActivity ? `, ${OrdpoolBlocksRepository_1.ORDPOOL_ACTIVITY_DB_FIELDS}` : ''} -- HACK -- Ordpool activity lists, only where a block is shown
+        SELECT ${BLOCK_DB_FIELDS}${auditFields()}${ordpoolActivity ? `, ${OrdpoolBlocksRepository_1.ORDPOOL_ACTIVITY_DB_FIELDS}` : ''} -- HACK -- Ordpool activity lists, only where a block is shown
         FROM blocks
         JOIN pools ON blocks.pool_id = pools.id
 
         -- HACK -- Ordpool Stats
         LEFT JOIN ordpool_stats ON blocks.hash = ordpool_stats.hash
-
+        ${auditJoin()}
         WHERE blocks.height = ? AND stale = 0`, [height]);
             if (rows.length <= 0) {
                 return null;
@@ -546,21 +518,60 @@ class BlocksRepository {
         }
     }
     /**
+     * Get the canonical block hash at a given height
+     * @asyncSafe
+     */
+    async $getCanonicalBlockHashByHeight(height) {
+        try {
+            const [rows] = await database_1.default.query(`
+        SELECT hash
+        FROM blocks
+        WHERE height = ? AND stale = 0
+        LIMIT 1`, [height]);
+            if (rows.length <= 0) {
+                return null;
+            }
+            return rows[0].hash;
+        }
+        catch (e) {
+            logger_1.default.err(`Cannot get canonical block hash at height ${height}. Reason: ` + (e instanceof Error ? e.message : e));
+            throw e;
+        }
+    }
+    /**
+     * Check whether a block hash is already present in the blocks table
+     * @asyncSafe
+     */
+    async $isBlockIndexed(hash) {
+        if (!common_1.Common.indexingEnabled()) {
+            return false;
+        }
+        try {
+            const [rows] = await database_1.default.query(`SELECT hash FROM blocks WHERE hash = ? LIMIT 1`, [hash]);
+            return rows.length > 0;
+        }
+        catch (e) {
+            logger_1.default.err(`Cannot check if block ${hash} is indexed. Reason: ` + (e instanceof Error ? e.message : e));
+        }
+        return false;
+    }
+    /**
      * Get one block by hash
      * @param ordpoolActivity HACK -- Ordpool: false skips the seven activity lists
      *   (the block then carries no ordpool stats), for callers that read only
      *   ids, heights, the pool or the fee fields.
+     * @asyncSafe
      */
     async $getBlockByHash(hash, ordpoolActivity = true) {
         try {
             const [rows] = await database_1.default.query(`
-        SELECT ${BLOCK_DB_FIELDS}${ordpoolActivity ? `, ${OrdpoolBlocksRepository_1.ORDPOOL_ACTIVITY_DB_FIELDS}` : ''} -- HACK -- Ordpool activity lists, only where a block is shown
+        SELECT ${BLOCK_DB_FIELDS}${auditFields()}${ordpoolActivity ? `, ${OrdpoolBlocksRepository_1.ORDPOOL_ACTIVITY_DB_FIELDS}` : ''} -- HACK -- Ordpool activity lists, only where a block is shown
         FROM blocks
         JOIN pools ON blocks.pool_id = pools.id
 
         -- HACK -- Ordpool Stats
         LEFT JOIN ordpool_stats ON blocks.hash = ordpool_stats.hash
-
+        ${auditJoin()}
         WHERE blocks.hash = ?`, [hash]);
             if (rows.length <= 0) {
                 return null;
@@ -569,6 +580,66 @@ class BlocksRepository {
         }
         catch (e) {
             logger_1.default.err(`Cannot get indexed block ${hash}. Reason: ` + (e instanceof Error ? e.message : e));
+            throw e;
+        }
+    }
+    /**
+     * Get the fields shown for stale chain tips, for the canonical blocks at the given
+     * heights and the blocks with the given hashes, in a single query
+     * @asyncSafe
+     */
+    async $getStaleTipBlocks(heights, hashes) {
+        const conditions = [];
+        if (heights.length) {
+            conditions.push(`(blocks.height IN (${heights.map(() => '?').join(',')}) AND blocks.stale = 0)`);
+        }
+        if (hashes.length) {
+            conditions.push(`blocks.hash IN (${hashes.map(() => '?').join(',')})`);
+        }
+        if (!conditions.length) {
+            return [];
+        }
+        try {
+            const [rows] = await database_1.default.query(`
+        SELECT
+          blocks.hash AS id,
+          blocks.height,
+          UNIX_TIMESTAMP(blocks.blockTimestamp) AS timestamp,
+          blocks.size,
+          blocks.weight,
+          blocks.tx_count,
+          blocks.median_fee AS medianFee,
+          blocks.fee_span AS feeRange,
+          blocks.coinbase_raw AS coinbaseRaw,
+          UNIX_TIMESTAMP(blocks.first_seen) AS firstSeen,
+          pools.unique_id AS poolId,
+          pools.name AS poolName,
+          pools.slug AS poolSlug
+        FROM blocks
+        JOIN pools ON blocks.pool_id = pools.id
+        WHERE ${conditions.join(' OR ')}`, [...heights, ...hashes]);
+            return rows.map(row => ({
+                id: row.id,
+                height: row.height,
+                timestamp: row.timestamp,
+                size: row.size,
+                weight: row.weight,
+                tx_count: row.tx_count,
+                extras: {
+                    medianFee: row.medianFee,
+                    feeRange: JSON.parse(row.feeRange),
+                    pool: {
+                        id: row.poolId,
+                        name: row.poolName,
+                        slug: row.poolSlug,
+                        minerNames: this.getPoolMinerNames(row.poolName, row.coinbaseRaw),
+                    },
+                    firstSeen: this.parseFirstSeen(row.firstSeen),
+                },
+            }));
+        }
+        catch (e) {
+            logger_1.default.err(`Cannot get stale tip blocks. Reason: ` + (e instanceof Error ? e.message : e));
             throw e;
         }
     }
@@ -739,14 +810,15 @@ class BlocksRepository {
      */
     async $getHistoricalBlockFees(div, interval, timespan) {
         try {
+            const withPrices = common_1.Common.blockPricesIndexingEnabled();
             let query = `SELECT
         CAST(AVG(blocks.height) as INT) as avgHeight,
         CAST(AVG(UNIX_TIMESTAMP(blockTimestamp)) as INT) as timestamp,
-        CAST(AVG(fees) as INT) as avgFees,
-        prices.USD
-        FROM blocks
+        CAST(AVG(fees) as INT) as avgFees${withPrices ? `,
+        prices.USD` : ''}
+        FROM blocks${withPrices ? `
         JOIN blocks_prices on blocks_prices.height = blocks.height
-        JOIN prices on prices.id = blocks_prices.price_id
+        JOIN prices on prices.id = blocks_prices.price_id` : ''}
         WHERE stale = 0
       `;
             if (interval !== null) {
@@ -770,14 +842,15 @@ class BlocksRepository {
      */
     async $getHistoricalBlockRewards(div, interval) {
         try {
+            const withPrices = common_1.Common.blockPricesIndexingEnabled();
             let query = `SELECT
         CAST(AVG(blocks.height) as INT) as avgHeight,
         CAST(AVG(UNIX_TIMESTAMP(blockTimestamp)) as INT) as timestamp,
-        CAST(AVG(reward) as INT) as avgRewards,
-        prices.USD
-        FROM blocks
+        CAST(AVG(reward) as INT) as avgRewards${withPrices ? `,
+        prices.USD` : ''}
+        FROM blocks${withPrices ? `
         JOIN blocks_prices on blocks_prices.height = blocks.height
-        JOIN prices on prices.id = blocks_prices.price_id
+        JOIN prices on prices.id = blocks_prices.price_id` : ''}
         WHERE stale = 0
       `;
             if (interval !== null) {
@@ -796,18 +869,21 @@ class BlocksRepository {
      * Get the historical averaged block fee rate percentiles
      * @asyncSafe
      */
-    async $getHistoricalBlockFeeRates(div, interval) {
+    async $getHistoricalBlockFeeRates(div, interval, precise = false) {
         try {
+            const avgFee = (index) => precise
+                ? `ROUND(AVG(JSON_EXTRACT(fee_span, '$[${index}]')), 3)`
+                : `CAST(AVG(JSON_EXTRACT(fee_span, '$[${index}]')) as INT)`;
             let query = `SELECT
         CAST(AVG(height) as INT) as avgHeight,
         CAST(AVG(UNIX_TIMESTAMP(blockTimestamp)) as INT) as timestamp,
-        CAST(AVG(JSON_EXTRACT(fee_span, '$[0]')) as INT) as avgFee_0,
-        CAST(AVG(JSON_EXTRACT(fee_span, '$[1]')) as INT) as avgFee_10,
-        CAST(AVG(JSON_EXTRACT(fee_span, '$[2]')) as INT) as avgFee_25,
-        CAST(AVG(JSON_EXTRACT(fee_span, '$[3]')) as INT) as avgFee_50,
-        CAST(AVG(JSON_EXTRACT(fee_span, '$[4]')) as INT) as avgFee_75,
-        CAST(AVG(JSON_EXTRACT(fee_span, '$[5]')) as INT) as avgFee_90,
-        CAST(AVG(JSON_EXTRACT(fee_span, '$[6]')) as INT) as avgFee_100
+        ${avgFee(0)} as avgFee_0,
+        ${avgFee(1)} as avgFee_10,
+        ${avgFee(2)} as avgFee_25,
+        ${avgFee(3)} as avgFee_50,
+        ${avgFee(4)} as avgFee_75,
+        ${avgFee(5)} as avgFee_90,
+        ${avgFee(6)} as avgFee_100
       FROM blocks
       WHERE stale = 0`;
             if (interval !== null) {
@@ -823,38 +899,15 @@ class BlocksRepository {
         }
     }
     /**
-     * Get the historical averaged block sizes
+     * Get the historical averaged block sizes and weights
      * @asyncSafe
      */
-    async $getHistoricalBlockSizes(div, interval) {
+    async $getHistoricalBlockSizesAndWeights(div, interval) {
         try {
             let query = `SELECT
         CAST(AVG(height) as INT) as avgHeight,
         CAST(AVG(UNIX_TIMESTAMP(blockTimestamp)) as INT) as timestamp,
-        CAST(AVG(size) as INT) as avgSize
-      FROM blocks
-      WHERE stale = 0`;
-            if (interval !== null) {
-                query += ` AND blockTimestamp BETWEEN DATE_SUB(NOW(), INTERVAL ${interval}) AND NOW()`;
-            }
-            query += ` GROUP BY UNIX_TIMESTAMP(blockTimestamp) DIV ${div}`;
-            const [rows] = await database_1.default.query(query);
-            return rows;
-        }
-        catch (e) {
-            logger_1.default.err('Cannot generate block size and weight history. Reason: ' + (e instanceof Error ? e.message : e));
-            throw e;
-        }
-    }
-    /**
-     * Get the historical averaged block weights
-     * @asyncSafe
-     */
-    async $getHistoricalBlockWeights(div, interval) {
-        try {
-            let query = `SELECT
-        CAST(AVG(height) as INT) as avgHeight,
-        CAST(AVG(UNIX_TIMESTAMP(blockTimestamp)) as INT) as timestamp,
+        CAST(AVG(size) as INT) as avgSize,
         CAST(AVG(weight) as INT) as avgWeight
       FROM blocks
       WHERE stale = 0`;
@@ -863,7 +916,10 @@ class BlocksRepository {
             }
             query += ` GROUP BY UNIX_TIMESTAMP(blockTimestamp) DIV ${div}`;
             const [rows] = await database_1.default.query(query);
-            return rows;
+            return {
+                sizes: rows.map(row => ({ avgHeight: row.avgHeight, timestamp: row.timestamp, avgSize: row.avgSize })),
+                weights: rows.map(row => ({ avgHeight: row.avgHeight, timestamp: row.timestamp, avgWeight: row.avgWeight })),
+            };
         }
         catch (e) {
             logger_1.default.err('Cannot generate block size and weight history. Reason: ' + (e instanceof Error ? e.message : e));
@@ -1021,24 +1077,6 @@ class BlocksRepository {
         }
     }
     /**
-     * Save indexed median fee to avoid recomputing it later
-     *
-     * @param id
-     * @param feePercentiles
-     * @asyncSafe
-     */
-    async $saveFeePercentilesForBlockId(id, feePercentiles) {
-        try {
-            await database_1.default.query(`
-        UPDATE blocks SET fee_percentiles = ?, median_fee_amt = ?
-        WHERE hash = ?`, [JSON.stringify(feePercentiles), feePercentiles[3], id]);
-        }
-        catch (e) {
-            logger_1.default.err(`Cannot update block fee_percentiles. Reason: ` + (e instanceof Error ? e.message : e));
-            throw e;
-        }
-    }
-    /**
      * Save indexed effective fee statistics
      *
      * @param id
@@ -1081,11 +1119,11 @@ class BlocksRepository {
      * @param poolId
      * @asyncSafe
      */
-    async $savePool(id, poolId) {
+    async $savePool(id, poolId, connection) {
         try {
             await database_1.default.query(`
         UPDATE blocks SET pool_id = ?, definition_hash = ?
-        WHERE hash = ?`, [poolId, pools_updater_1.default.currentSha, id]);
+        WHERE hash = ?`, [poolId, pools_updater_1.default.currentSha, id], 'debug', connection);
         }
         catch (e) {
             logger_1.default.err(`Cannot update block pool. Reason: ` + (e instanceof Error ? e.message : e));
@@ -1195,6 +1233,10 @@ class BlocksRepository {
         blk.previousblockhash = dbBlk.previousblockhash;
         blk.mediantime = dbBlk.mediantime;
         blk.indexVersion = dbBlk.index_version;
+        blk.stale = dbBlk.stale;
+        if (dbBlk.stale) {
+            blk.canonical = await this.$getCanonicalBlockHashByHeight(dbBlk.height) || undefined;
+        }
         // BlockExtension
         extras.totalFees = dbBlk.totalFees;
         extras.medianFee = dbBlk.medianFee;
@@ -1227,13 +1269,8 @@ class BlocksRepository {
         extras.utxoSetSize = dbBlk.utxoSetSize;
         extras.totalInputAmt = dbBlk.totalInputAmt;
         extras.virtualSize = dbBlk.weight / 4.0;
-        extras.firstSeen = null;
-        if (config_1.default.CORE_RPC.DEBUG_LOG_PATH) {
-            const dbFirstSeen = parseFloat(dbBlk.firstSeen);
-            if (dbFirstSeen > 1) { // Sentinel value 1 indicates that we could not find first seen time
-                extras.firstSeen = dbFirstSeen;
-            }
-        }
+        extras.coinbaseBip54 = dbBlk.coinbaseBip54;
+        extras.firstSeen = this.parseFirstSeen(dbBlk.firstSeen);
         // Re-org can happen after indexing so we need to always get the
         // latest state from core
         extras.orphans = chain_tips_1.default.getOrphanedBlocksAtHeight(dbBlk.height);
@@ -1242,11 +1279,10 @@ class BlocksRepository {
         extras.expectedFees = null;
         extras.expectedWeight = null;
         if (config_1.default.MEMPOOL.AUDIT) {
-            const auditScore = await BlocksAuditsRepository_1.default.$getBlockAuditScore(dbBlk.id);
-            if (auditScore != null) {
-                extras.matchRate = auditScore.matchRate;
-                extras.expectedFees = auditScore.expectedFees;
-                extras.expectedWeight = auditScore.expectedWeight;
+            if (dbBlk.matchRate != null) {
+                extras.matchRate = dbBlk.matchRate;
+                extras.expectedFees = dbBlk.expectedFees;
+                extras.expectedWeight = dbBlk.expectedWeight;
             }
         }
         // If we're missing block summary related field, check if we can populate them on the fly now
@@ -1276,13 +1312,28 @@ class BlocksRepository {
                 await this.$updateFeeAmounts(dbBlk.id, extras.feePercentiles, extras.medianFeeAmt);
             }
         }
-        if (extras.pool.name === 'OCEAN') {
-            extras.pool.minerNames = (0, bitcoin_script_1.parseDATUMTemplateCreator)(extras.coinbaseRaw);
-        }
+        extras.pool.minerNames = this.getPoolMinerNames(extras.pool.name, extras.coinbaseRaw);
+        extras.sv2 = (0, bitcoin_script_1.isSv2Coinbase)(extras.coinbaseRaw);
         // HACK -- Ordpool Stats
         extras.ordpoolStats = OrdpoolBlocksRepository_1.default.formatDbBlockIntoOrdpoolStats(dbBlk);
         blk.extras = extras;
         return blk;
+    }
+    parseFirstSeen(dbFirstSeen) {
+        if (!config_1.default.CORE_RPC.DEBUG_LOG_PATH) {
+            return null;
+        }
+        const firstSeen = parseFloat(dbFirstSeen);
+        return firstSeen > 1 ? firstSeen : null; // Sentinel value 1 indicates that we could not find first seen time
+    }
+    getPoolMinerNames(poolName, coinbaseRaw) {
+        if (poolName === 'OCEAN') {
+            return (0, bitcoin_script_1.parseDATUMTemplateCreator)(coinbaseRaw);
+        }
+        else if (poolName === 'DMND') {
+            return (0, bitcoin_script_1.parseDMNDTemplateCreator)(coinbaseRaw);
+        }
+        return null;
     }
     // Execute reindexing tasks & lazy schema migrations
     async $migrateBlocks() {
@@ -1344,6 +1395,42 @@ class BlocksRepository {
             throw e;
         }
         return blocksMigrated;
+    }
+    /** @asyncSafe */
+    async $getBlocksMissingBip54Tag() {
+        const timeFirstMainnetBip54Coinbase = 1771507776;
+        const query = `SELECT 
+    hash as id, 
+    height,
+    UNIX_TIMESTAMP(blocks.blockTimestamp) AS timestamp,
+    stale
+    FROM blocks
+    where coinbase_bip_54 IS NULL AND
+    height > 0 AND
+    blockTimestamp >= FROM_UNIXTIME(${timeFirstMainnetBip54Coinbase})
+    ORDER BY height DESC`;
+        try {
+            const [blocks] = await database_1.default.query(query);
+            return blocks.map((block) => ({
+                ...block,
+                stale: !!block.stale
+            }));
+        }
+        catch (e) {
+            logger_1.default.err(`Cannot get blocks with missing bip54 flag. Reason: ` + (e instanceof Error ? e.message : e));
+        }
+        return [];
+    }
+    async $updateCoinbaseBip54(result, hash) {
+        const query = `UPDATE blocks SET coinbase_bip_54 = ? WHERE hash = ?`;
+        const params = [result, hash];
+        try {
+            await database_1.default.query(query, params);
+        }
+        catch (e) {
+            logger_1.default.err(`Couldn't update coinbaseBip54 field for block ${hash}. Reason: ` + (e instanceof Error ? e.message : e));
+            throw e;
+        }
     }
 }
 exports.default = new BlocksRepository();

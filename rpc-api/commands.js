@@ -53,6 +53,7 @@ module.exports = {
     getTxOut: 'gettxout',
     getTxOutProof: 'gettxoutproof',
     getTxOutSetInfo: 'gettxoutsetinfo',
+    getTxSpendingPrevout: 'gettxspendingprevout',
     getUnconfirmedBalance: 'getunconfirmedbalance',
     getWalletInfo: 'getwalletinfo',
     help: 'help',

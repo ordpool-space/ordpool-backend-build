@@ -46,6 +46,11 @@ const defaults = {
         'ALLOW_UNREACHABLE': true,
         'PRICE_UPDATES_PER_HOUR': 1,
         'MAX_TRACKED_ADDRESSES': 1,
+        'MAX_BUFFERED_AMOUNT': 10_000_000,
+        'MAX_MESSAGE_SIZE': 50_000,
+        'MAX_TRACKED_TXS': 100,
+        'MSG_RATE_LIMIT': 100,
+        'MSG_RATE_WINDOW': 10_000,
     },
     'ESPLORA': {
         'REST_API_URL': 'http://127.0.0.1:3000',
@@ -55,7 +60,7 @@ const defaults = {
         'REQUEST_TIMEOUT': 10000,
         'FALLBACK_TIMEOUT': 5000,
         'FALLBACK': [],
-        'MAX_BEHIND_TIP': 2,
+        'MAX_BEHIND_TIP': null,
         'SH_CREATES_FALLBACK_URL': '',
         'READYZ_URL': '', // HACK -- Ordpool: rbitcoin's default health listener
     },
@@ -109,7 +114,6 @@ const defaults = {
     'LIGHTNING': {
         'ENABLED': false,
         'BACKEND': 'lnd',
-        'TOPOLOGY_FOLDER': '',
         'STATS_REFRESH_INTERVAL': 600,
         'GRAPH_REFRESH_INTERVAL': 600,
         'LOGGER_UPDATE_INTERVAL': 30,

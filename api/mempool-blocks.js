@@ -17,6 +17,7 @@ class MempoolBlocks {
     mempoolBlocks = [];
     mempoolBlockDeltas = [];
     txSelectionWorker = null;
+    txSelectionWorkerInitialized = false;
     rustInitialized = false;
     rustGbtGenerator = new rust_gbt_1.GbtGenerator(config_1.default.MEMPOOL.BLOCK_WEIGHT_UNITS, config_1.default.MEMPOOL.MEMPOOL_BLOCKS_AMOUNT);
     nextUid = 1;
@@ -108,10 +109,16 @@ class MempoolBlocks {
         if (saveResults) {
             this.resetUids();
         }
+        const uidMap = saveResults ? this.uidMap : new Map();
+        const txidMap = saveResults ? this.txidMap : new Map();
         // set missing short ids
         for (const txid of transactions) {
-            const tx = newMempool[txid];
-            this.setUid(tx, !saveResults);
+            if (saveResults) {
+                this.setUid(newMempool[txid]);
+            }
+            else {
+                this.setTempUid(txid, uidMap, txidMap);
+            }
         }
         const accelerations = useAccelerations ? mempool_1.default.getAccelerations() : {};
         // prepare a stripped down version of the mempool with only the minimum necessary data
@@ -119,17 +126,18 @@ class MempoolBlocks {
         const strippedMempool = new Map();
         for (const txid of transactions) {
             const entry = newMempool[txid];
-            if (entry.uid !== null && entry.uid !== undefined) {
+            const uid = txidMap.get(txid);
+            if (uid !== undefined) {
                 const stripped = {
-                    uid: entry.uid,
+                    uid,
                     fee: entry.fee + (useAccelerations && (!accelerationPool || accelerations[entry.txid]?.pools?.includes(accelerationPool)) ? (accelerations[entry.txid]?.feeDelta || 0) : 0),
                     weight: (entry.adjustedVsize * 4),
                     sigops: entry.sigops,
                     feePerVsize: entry.adjustedFeePerVsize || entry.feePerVsize,
                     effectiveFeePerVsize: entry.effectiveFeePerVsize || entry.adjustedFeePerVsize || entry.feePerVsize,
-                    inputs: entry.vin.map(v => this.getUid(newMempool[v.txid])).filter(uid => (uid !== null && uid !== undefined)),
+                    inputs: entry.vin.map(v => txidMap.get(v.txid)).filter(uid => uid !== undefined),
                 };
-                strippedMempool.set(entry.uid, stripped);
+                strippedMempool.set(uid, stripped);
             }
         }
         // (re)initialize tx selection worker thread
@@ -154,8 +162,9 @@ class MempoolBlocks {
                 });
                 this.txSelectionWorker?.once('error', reject);
             });
+            this.txSelectionWorkerInitialized = saveResults;
             this.txSelectionWorker.postMessage({ type: 'set', mempool: strippedMempool });
-            const { blocks, rates, clusters } = this.convertResultTxids(await workerResultPromise);
+            const { blocks, rates, clusters } = this.convertResultTxids(await workerResultPromise, uidMap);
             // clean up thread error listener
             this.txSelectionWorker?.removeListener('error', threadErrorListener);
             const processed = await this.processBlockTemplates(newMempool, blocks, null, Object.entries(rates), Object.values(clusters), candidates, accelerations, accelerationPool, saveResults);
@@ -169,7 +178,7 @@ class MempoolBlocks {
     }
     /** @asyncSafe */
     async $updateBlockTemplates(transactions, newMempool, added, removed, candidates, accelerationDelta = [], saveResults = false, useAccelerations = false) {
-        if (!this.txSelectionWorker) {
+        if (!this.txSelectionWorker || !this.txSelectionWorkerInitialized) {
             // need to reset the worker
             await this.$makeBlockTemplates(transactions, newMempool, candidates, saveResults, useAccelerations);
             return;
@@ -229,27 +238,46 @@ class MempoolBlocks {
             this.resetUids();
         }
         const transactions = txids.map(txid => newMempool[txid]).filter(tx => tx != null);
+        const uidMap = saveResults ? this.uidMap : new Map();
+        const txidMap = saveResults ? this.txidMap : new Map();
         // set missing short ids
         for (const tx of transactions) {
-            this.setUid(tx, !saveResults);
+            if (saveResults) {
+                this.setUid(tx, true);
+            }
+            else {
+                this.setTempUid(tx.txid, uidMap, txidMap);
+            }
         }
         // set short ids for transaction inputs
-        for (const tx of transactions) {
-            tx.inputs = tx.vin.map(v => this.getUid(newMempool[v.txid])).filter(uid => (uid !== null && uid !== undefined));
-        }
+        const rustTransactions = transactions.map(tx => {
+            const inputs = tx.vin.map(v => txidMap.get(v.txid)).filter(uid => uid !== undefined);
+            if (saveResults) {
+                tx.inputs = inputs;
+                return tx;
+            }
+            return {
+                uid: txidMap.get(tx.txid),
+                order: tx.order,
+                fee: tx.fee,
+                weight: tx.weight,
+                sigops: tx.sigops,
+                effectiveFeePerVsize: tx.effectiveFeePerVsize,
+                inputs,
+            };
+        });
         const accelerations = useAccelerations ? mempool_1.default.getAccelerations() : {};
         const acceleratedList = accelerationPool ? Object.values(accelerations).filter(acc => newMempool[acc.txid] && acc.pools.includes(accelerationPool)) : Object.values(accelerations).filter(acc => newMempool[acc.txid]);
         const convertedAccelerations = acceleratedList.map(acc => {
-            this.setUid(newMempool[acc.txid], true);
             return {
-                uid: this.getUid(newMempool[acc.txid]),
+                uid: saveResults ? this.setUid(newMempool[acc.txid], true) : this.setTempUid(acc.txid, uidMap, txidMap),
                 delta: acc.feeDelta,
             };
         });
         // run the block construction algorithm in a separate thread, and wait for a result
         const rustGbt = saveResults ? this.rustGbtGenerator : new rust_gbt_1.GbtGenerator(config_1.default.MEMPOOL.BLOCK_WEIGHT_UNITS, config_1.default.MEMPOOL.MEMPOOL_BLOCKS_AMOUNT);
         try {
-            const { blocks, blockWeights, rates, clusters, overflow } = this.convertNapiResultTxids(await rustGbt.make(transactions, convertedAccelerations, this.nextUid));
+            const { blocks, blockWeights, rates, clusters, overflow } = this.convertNapiResultTxids(await rustGbt.make(rustTransactions, convertedAccelerations, saveResults ? this.nextUid : uidMap.size + 1), uidMap);
             if (saveResults) {
                 this.rustInitialized = true;
             }
@@ -267,10 +295,6 @@ class MempoolBlocks {
             }
         }
         return this.mempoolBlocks;
-    }
-    /** @asyncSafe */
-    async $oneOffRustBlockTemplates(transactions, newMempool, candidates, useAccelerations, accelerationPool) {
-        return this.$rustMakeBlockTemplates(transactions, newMempool, candidates, false, useAccelerations, accelerationPool);
     }
     /** @asyncSafe */
     async $rustUpdateBlockTemplates(transactions, newMempool, added, removed, candidates, useAccelerations, accelerationPool, dryRun = false) {
@@ -374,7 +398,7 @@ class MempoolBlocks {
                             }
                             else {
                                 if (!ancestor) {
-                                    console.log('txid missing from mempool! ', txid, candidates?.txs[txid]);
+                                    logger_1.default.warn(`txid missing from mempool! ${txid} ${candidates?.txs[txid]}`);
                                     return;
                                 }
                                 const relative = {
@@ -639,6 +663,15 @@ class MempoolBlocks {
             return tx.uid;
         }
     }
+    setTempUid(txid, uidMap, txidMap) {
+        let uid = txidMap.get(txid);
+        if (uid === undefined) {
+            uid = uidMap.size + 1;
+            uidMap.set(uid, txid);
+            txidMap.set(txid, uid);
+        }
+        return uid;
+    }
     getUid(tx) {
         if (tx) {
             return this.txidMap.get(tx.txid);
@@ -654,32 +687,32 @@ class MempoolBlocks {
             tx.uid = undefined;
         }
     }
-    convertResultTxids({ blocks, rates, clusters }) {
+    convertResultTxids({ blocks, rates, clusters }, uidMap = this.uidMap) {
         const convertedBlocks = blocks.map(block => block.map(uid => {
-            return this.uidMap.get(uid) || '';
+            return uidMap.get(uid) || '';
         }));
         const convertedRates = {};
         for (const rateUid of rates.keys()) {
-            const rateTxid = this.uidMap.get(rateUid);
+            const rateTxid = uidMap.get(rateUid);
             if (rateTxid) {
                 convertedRates[rateTxid] = rates.get(rateUid);
             }
         }
         const convertedClusters = {};
         for (const rootUid of clusters.keys()) {
-            const rootTxid = this.uidMap.get(rootUid);
+            const rootTxid = uidMap.get(rootUid);
             if (rootTxid) {
                 const members = clusters.get(rootUid)?.map(uid => {
-                    return this.uidMap.get(uid);
+                    return uidMap.get(uid);
                 });
                 convertedClusters[rootTxid] = members;
             }
         }
         return { blocks: convertedBlocks, rates: convertedRates, clusters: convertedClusters };
     }
-    convertNapiResultTxids({ blocks, blockWeights, rates, clusters, overflow }) {
+    convertNapiResultTxids({ blocks, blockWeights, rates, clusters, overflow }, uidMap = this.uidMap) {
         const convertedBlocks = blocks.map(block => block.map(uid => {
-            const txid = this.uidMap.get(uid);
+            const txid = uidMap.get(uid);
             if (txid !== undefined) {
                 return txid;
             }
@@ -689,15 +722,15 @@ class MempoolBlocks {
         }));
         const convertedRates = [];
         for (const [rateUid, rate] of rates) {
-            const rateTxid = this.uidMap.get(rateUid);
+            const rateTxid = uidMap.get(rateUid);
             convertedRates.push([rateTxid, rate]);
         }
         const convertedClusters = [];
         for (const cluster of clusters) {
-            convertedClusters.push(cluster.map(uid => this.uidMap.get(uid)));
+            convertedClusters.push(cluster.map(uid => uidMap.get(uid)));
         }
         const convertedOverflow = overflow.map(uid => {
-            const txid = this.uidMap.get(uid);
+            const txid = uidMap.get(uid);
             if (txid !== undefined) {
                 return txid;
             }

@@ -13,6 +13,7 @@ const config_1 = __importDefault(require("../config"));
 // an empty array + a 1-day Cache-Control: the frontend renders the
 // sections behind `*ngIf="list.length"` so empty lists vanish
 // silently, no red rows in DevTools, no console errors.
+const PROXY_PATH_SEGMENT_REGEX = /^(?!\.{1,2}$)[^\p{Cc}/?#\\]{1,256}$/u;
 class AboutRoutes {
     initRoutes(app) {
         app

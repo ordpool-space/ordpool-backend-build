@@ -36,6 +36,7 @@ const backend_info_1 = __importDefault(require("../api/backend-info"));
 const logger_1 = __importDefault(require("../logger"));
 const socks_proxy_agent_1 = require("socks-proxy-agent");
 const common_1 = require("../api/common");
+const BlocksRepository_1 = __importDefault(require("../repositories/BlocksRepository"));
 /**
  * Maintain the most recent version of pools-v2.json
  */
@@ -43,6 +44,7 @@ class PoolsUpdater {
     tag = 'PoolsUpdater';
     lastRun = 0;
     currentSha = null;
+    recheck = null;
     poolsUrl = config_1.default.MEMPOOL.POOLS_JSON_URL;
     treeUrl = config_1.default.MEMPOOL.POOLS_JSON_TREE_URL;
     /**
@@ -72,14 +74,21 @@ class PoolsUpdater {
         const json = JSON.parse(raw);
         pools_parser_1.default.setMiningPools(json);
         if (config_1.default.DATABASE.ENABLED === true) {
+            // The in-memory blocks are still empty here (index.ts loads the block
+            // caches afterwards), so a changed definition needs no recheck of them:
+            // migratePoolsJson makes the next cache load skip the cached blocks.
+            const connection = await (await database_1.default.getPool()).getConnection();
             try {
-                await database_1.default.query('START TRANSACTION;');
-                await pools_parser_1.default.migratePoolsJson();
-                await database_1.default.query('COMMIT;');
+                await connection.beginTransaction();
+                await pools_parser_1.default.migratePoolsJson(connection);
+                await connection.commit();
             }
             catch (e) {
-                await database_1.default.query('ROLLBACK;');
+                await connection.rollback();
                 throw e;
+            }
+            finally {
+                connection.release();
             }
         }
     }
@@ -99,6 +108,9 @@ class PoolsUpdater {
     async updatePoolsJson() {
         if (['mainnet', 'testnet', 'signet', 'testnet4', 'regtest'].includes(config_1.default.MEMPOOL.NETWORK) === false ||
             config_1.default.MEMPOOL.ENABLED === false) {
+            return;
+        }
+        if (this.recheck) {
             return;
         }
         const now = new Date().getTime() / 1000;
@@ -143,15 +155,27 @@ class PoolsUpdater {
                 logger_1.default.info(`Mining pools-v2.json (${githubSha}) import completed (no database)`, this.tag);
                 return;
             }
+            const previousSha = this.currentSha;
+            const recheckFromHeight = (await BlocksRepository_1.default.$mostRecentBlockHeight()) - 10;
+            const connection = await (await database_1.default.getPool()).getConnection();
             try {
-                await database_1.default.query('START TRANSACTION;');
-                await this.updateDBSha(githubSha);
-                await pools_parser_1.default.migratePoolsJson();
-                await database_1.default.query('COMMIT;');
+                await connection.beginTransaction();
+                await this.updateDBSha(githubSha, connection);
+                const clearCache = await pools_parser_1.default.migratePoolsJson(connection);
+                await connection.commit();
+                if (clearCache) {
+                    this.recheck = { sha: githubSha, fromHeight: recheckFromHeight };
+                }
             }
             catch (e) {
                 logger_1.default.err(`Could not migrate mining pools, rolling back. Exception: ${JSON.stringify(e)}`, this.tag);
-                await database_1.default.query('ROLLBACK;');
+                this.currentSha = previousSha;
+                await connection.rollback();
+                await database_1.default.query(`UPDATE blocks SET definition_hash = ? WHERE definition_hash = ? AND height >= ?`, [previousSha, githubSha, recheckFromHeight]);
+                throw e;
+            }
+            finally {
+                connection.release();
             }
             logger_1.default.info(`Mining pools-v2.json (${githubSha}) import completed`, this.tag);
         }
@@ -161,18 +185,32 @@ class PoolsUpdater {
             logger_1.default.err(`PoolsUpdater failed. Will try again in 10 minutes. Exception: ${JSON.stringify(e)}`, this.tag);
         }
     }
+    /** @asyncSafe */
+    async $recheckBlocks() {
+        if (!this.recheck) {
+            return;
+        }
+        try {
+            await pools_parser_1.default.$refreshStaleBlocks(this.recheck.sha, this.recheck.fromHeight);
+            this.recheck = null;
+        }
+        catch (e) {
+            logger_1.default.err(`Could not recheck blocks after mining pools update, will retry. Reason: ${e instanceof Error ? e.message : e}`, this.tag);
+        }
+    }
     /**
      * Fetch our latest pools-v2.json sha from the db
      */
-    async updateDBSha(githubSha) {
+    async updateDBSha(githubSha, connection) {
         this.currentSha = githubSha;
         if (config_1.default.DATABASE.ENABLED === true) {
             try {
-                await database_1.default.query('DELETE FROM state where name="pools_json_sha"');
-                await database_1.default.query(`INSERT INTO state VALUES('pools_json_sha', NULL, '${githubSha}')`);
+                await database_1.default.query('DELETE FROM state where name="pools_json_sha"', undefined, 'debug', connection);
+                await database_1.default.query(`INSERT INTO state VALUES('pools_json_sha', NULL, '${githubSha}')`, undefined, 'debug', connection);
             }
             catch (e) {
                 logger_1.default.err('Cannot save github pools-v2.json sha into the db. Reason: ' + (e instanceof Error ? e.message : e), this.tag);
+                throw e;
             }
         }
     }
@@ -210,7 +248,6 @@ class PoolsUpdater {
      * @asyncUnsafe
      */
     async query(path) {
-        const setDelay = (secs = 1) => new Promise(resolve => setTimeout(() => resolve(), secs * 1000));
         const axiosOptions = {
             headers: {
                 'User-Agent': (config_1.default.MEMPOOL.USER_AGENT === 'mempool') ? `mempool/v${backend_info_1.default.getBackendInfo().version}` : `${config_1.default.MEMPOOL.USER_AGENT}`
@@ -248,7 +285,7 @@ class PoolsUpdater {
                 logger_1.default.err('Could not connect to Github. Reason: ' + (e instanceof Error ? e.message : e), this.tag);
                 retry++;
             }
-            await setDelay(config_1.default.MEMPOOL.EXTERNAL_RETRY_INTERVAL);
+            await common_1.Common.sleep$(config_1.default.MEMPOOL.EXTERNAL_RETRY_INTERVAL * 1000);
         }
         return undefined;
     }

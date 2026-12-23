@@ -24,10 +24,12 @@ exports.TransactionFlags = {
     p2wpkh: 4096n,
     p2wsh: 8192n,
     p2tr: 16384n,
+    post_quantum: 32768n,
     // behavior
     cpfp_parent: 65536n,
     cpfp_child: 131072n,
     replacement: 262144n,
+    acceleration: 524288n,
     // data
     op_return: 16777216n,
     fake_pubkey: 33554432n,

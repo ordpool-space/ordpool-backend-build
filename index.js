@@ -27,6 +27,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 };
 Object.defineProperty(exports, "__esModule", { value: true });
 const express_1 = __importDefault(require("express"));
+const fs = __importStar(require("fs"));
 const http = __importStar(require("http"));
 const WebSocket = __importStar(require("ws"));
 const bitcoin_api_factory_1 = __importDefault(require("./api/bitcoin/bitcoin-api-factory"));
@@ -74,11 +75,11 @@ const chain_tips_1 = __importDefault(require("./api/chain-tips"));
 const axios_1 = require("axios");
 const v8_1 = __importDefault(require("v8"));
 const format_1 = require("./utils/format");
+const api_1 = require("./utils/api");
 const redis_cache_1 = __importDefault(require("./api/redis-cache"));
 const acceleration_1 = __importDefault(require("./api/services/acceleration"));
 const bitcoin_core_routes_1 = __importDefault(require("./api/bitcoin/bitcoin-core.routes"));
 const bitcoin_second_client_1 = __importDefault(require("./api/bitcoin/bitcoin-second-client"));
-const acceleration_routes_1 = __importDefault(require("./api/acceleration/acceleration.routes"));
 const about_routes_1 = __importDefault(require("./api/about.routes"));
 const mempool_blocks_1 = __importDefault(require("./api/mempool-blocks"));
 const wallets_1 = __importDefault(require("./api/services/wallets"));
@@ -107,6 +108,10 @@ class Server {
     lastHeapLogTime = null;
     constructor() {
         this.app = (0, express_1.default)();
+        this.app.set('case sensitive routing', true);
+        if (cluster_1.default.isPrimary && config_1.default.MEMPOOL.UNIX_SOCKET_PATH) {
+            this.clearStaleUnixSocket(config_1.default.MEMPOOL.UNIX_SOCKET_PATH);
+        }
         if (!config_1.default.MEMPOOL.SPAWN_CLUSTER_PROCS) {
             void this.startServer();
             return;
@@ -251,7 +256,7 @@ class Server {
         /* HACK -- Ordpool: original upstream block retained for merge symmetry.
         await poolsUpdater.updatePoolsJson(); // Needs to be done before loading the disk cache because we sometimes wipe it
         if (config.DATABASE.ENABLED === true && config.MEMPOOL.ENABLED && ['mainnet', 'testnet', 'signet', 'testnet4', 'regtest'].includes(config.MEMPOOL.NETWORK) && !poolsUpdater.currentSha) {
-          logger.err(`Failed to retreive pools-v2.json sha, cannot run block indexing. Please make sure you've set valid urls in your mempool-config.json::MEMPOOL::POOLS_JSON_URL and mempool-config.json::MEMPOOL::POOLS_JSON_TREE_UR, aborting now`);
+          logger.err(`Failed to retrieve pools-v2.json sha, cannot run block indexing. Please make sure you've set valid urls in your mempool-config.json::MEMPOOL::POOLS_JSON_URL and mempool-config.json::MEMPOOL::POOLS_JSON_TREE_UR, aborting now`);
           return process.exit(1);
         }
         */
@@ -265,8 +270,15 @@ class Server {
                 await disk_cache_1.default.$loadMempoolCache();
             }
             else if (config_1.default.REDIS.ENABLED) {
+                let currentMempoolTxids;
+                try {
+                    currentMempoolTxids = new Set(await bitcoin_api_factory_1.default.$getRawMempool());
+                }
+                catch (e) {
+                    logger_1.default.warn(`Failed to fetch raw mempool before loading Redis cache. Reason: ${e instanceof Error ? e.message : e}`);
+                }
                 /** @asyncUnsafe */
-                await redis_cache_1.default.$loadCache();
+                await redis_cache_1.default.$loadCache(currentMempoolTxids);
             }
         }
         if (config_1.default.STATISTICS.ENABLED && config_1.default.DATABASE.ENABLED && cluster_1.default.isPrimary) {
@@ -293,6 +305,7 @@ class Server {
         this.setUpHttpApiRoutes();
         if (config_1.default.MEMPOOL.ENABLED) {
             void this.runMainUpdateLoop();
+            indexer_1.default.scheduleSingleTask('poolsStats', 0);
         }
         setInterval(() => { this.healthCheck(); }, 2500);
         if (config_1.default.LIGHTNING.ENABLED) {
@@ -306,6 +319,8 @@ class Server {
                 logger_1.default.notice(`Mempool Server is running on port ${config_1.default.MEMPOOL.HTTP_PORT}`);
             }
         });
+        this.server.keepAliveTimeout = 70 * 1000;
+        this.server.headersTimeout = 71 * 1000;
         if (this.serverUnixSocket) {
             this.serverUnixSocket.listen(config_1.default.MEMPOOL.UNIX_SOCKET_PATH, () => {
                 if (worker) {
@@ -315,6 +330,8 @@ class Server {
                     logger_1.default.notice(`Mempool Server is listening on ${config_1.default.MEMPOOL.UNIX_SOCKET_PATH}`);
                 }
             });
+            this.serverUnixSocket.keepAliveTimeout = 70 * 1000;
+            this.serverUnixSocket.headersTimeout = 71 * 1000;
         }
         /* HACK -- Ordpool: pools-updater $startService loop retired; bundled
          * file is the only source (see backend/src/tasks/_ordpool/pools-v2.json
@@ -322,6 +339,17 @@ class Server {
          *
          * void poolsUpdater.$startService();
          */
+    }
+    clearStaleUnixSocket(path) {
+        try {
+            if (fs.existsSync(path)) {
+                fs.unlinkSync(path);
+                logger_1.default.notice(`Removed stale unix socket ${path}`);
+            }
+        }
+        catch (e) {
+            logger_1.default.err(`Failed to remove stale unix socket ${path}. Reason: ${e instanceof Error ? e.message : e}`);
+        }
     }
     /** @asyncSafe */
     async runMainUpdateLoop() {
@@ -346,6 +374,7 @@ class Server {
             const latestAccelerations = await acceleration_1.default.$updateAccelerations();
             // HACK -- Ordpool: named span; upstream: await blocks.$updateBlocks();
             const numHandledBlocks = await loop_stall_monitor_1.default.span('blocks.$updateBlocks', () => blocks_1.default.$updateBlocks());
+            await pools_updater_1.default.$recheckBlocks();
             const pollRate = config_1.default.MEMPOOL.POLL_RATE_MS * (indexer_1.default.indexerIsRunning() ? 10 : 1);
             if (numHandledBlocks === 0) {
                 // HACK -- Ordpool: named span; upstream: await memPool.$updateMempool(...) with the same arguments
@@ -429,14 +458,18 @@ class Server {
             websocket_handler_1.default.addWebsocketServer(this.wssUnixSocket);
         }
         if (common_1.Common.isLiquid() && config_1.default.DATABASE.ENABLED) {
-            blocks_1.default.setNewBlockCallback(async () => {
+            /** @asyncSafe */
+            const parseElements = async () => {
                 try {
                     await elements_parser_1.default.$parse();
                 }
                 catch (e) {
                     logger_1.default.warn('Elements parsing error: ' + (e instanceof Error ? e.message : e));
                 }
-            });
+            };
+            blocks_1.default.setNewBlockCallback(parseElements);
+            void parseElements();
+            setInterval(() => { void parseElements(); }, 60_000);
         }
         websocket_handler_1.default.setupConnectionHandling();
         // HACK -- Ordpool: register the WS broadcaster that pushes
@@ -484,9 +517,6 @@ class Server {
             nodes_routes_1.default.initRoutes(this.app);
             channels_routes_1.default.initRoutes(this.app);
         }
-        if (config_1.default.MEMPOOL_SERVICES.ACCELERATIONS) {
-            acceleration_routes_1.default.initRoutes(this.app);
-        }
         if (config_1.default.WALLETS.ENABLED) {
             services_routes_1.default.initRoutes(this.app);
         }
@@ -495,6 +525,7 @@ class Server {
         }
         // HACK -- Ordpool API routes
         ordpool_routes_1.default.initRoutes(this.app);
+        this.app.use(api_1.apiErrorHandler);
     }
     healthCheck() {
         const now = Date.now();
@@ -511,6 +542,16 @@ class Server {
             this.warnedHeapCritical = false;
             this.maxHeapSize = 0;
             this.lastHeapLogTime = now;
+            this.server?.getConnections((error, count) => {
+                if (!error) {
+                    logger_1.default.debug(`${count} open TCP sockets`);
+                }
+            });
+            this.serverUnixSocket?.getConnections((error, count) => {
+                if (!error) {
+                    logger_1.default.debug(`${count} open unix sockets`);
+                }
+            });
         }
     }
     forceExit(exitEvent, code) {

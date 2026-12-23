@@ -50,6 +50,7 @@ const bitcoin_api_factory_1 = __importDefault(require("./bitcoin/bitcoin-api-fac
 const wallets_1 = __importDefault(require("./services/wallets"));
 const cpfp_1 = require("./cpfp");
 const stratum_1 = __importDefault(require("./services/stratum"));
+const p_limit_1 = __importDefault(require("../utils/p-limit"));
 const OrdpoolBlocksRepository_helper_1 = require("../repositories/OrdpoolBlocksRepository.helper");
 const esplora_proxy_limits_1 = require("./_ordpool/esplora-proxy-limits"); // HACK -- Ordpool
 const websocket_connection_limits_1 = require("./_ordpool/websocket-connection-limits"); // HACK -- Ordpool
@@ -72,14 +73,17 @@ class WebsocketHandler {
     lastRbfSummary = null;
     mempoolSequence = 0;
     accelerations = {};
-    // HACK -- Ordpool: from config WEBSOCKET_LIMITS (1 MB by default); upstream: 10_000_000
+    snapshotCache = { serialized: {} };
+    trackedTxLookups = new Map();
+    trackedTxLookupLimiter = (0, p_limit_1.default)(8);
+    // HACK -- Ordpool: from config WEBSOCKET_LIMITS (1 MB by default); upstream: config.MEMPOOL.MAX_BUFFERED_AMOUNT (10 MB)
     MAX_BUFFERED_AMOUNT = config_1.default.WEBSOCKET_LIMITS.MAX_BUFFERED_BYTES;
     // HACK -- Ordpool: global and per-client connection limits (websocket-connection-limits.ts).
     connectionLimiter = new websocket_connection_limits_1.WebsocketConnectionLimiter(config_1.default.WEBSOCKET_LIMITS.MAX_CONNECTIONS, config_1.default.WEBSOCKET_LIMITS.MAX_PER_CLIENT);
-    MAX_MESSAGE_SIZE = 50_000;
-    MAX_TRACKED_TXS = 100;
-    MSG_RATE_LIMIT = 100;
-    MSG_RATE_WINDOW = 10_000;
+    MAX_MESSAGE_SIZE = config_1.default.MEMPOOL.MAX_MESSAGE_SIZE;
+    MAX_TRACKED_TXS = config_1.default.MEMPOOL.MAX_TRACKED_TXS;
+    MSG_RATE_LIMIT = config_1.default.MEMPOOL.MSG_RATE_LIMIT;
+    MSG_RATE_WINDOW = config_1.default.MEMPOOL.MSG_RATE_WINDOW;
     constructor() { }
     addWebsocketServer(wss) {
         this.webSocketServers.push(wss);
@@ -147,7 +151,6 @@ class WebsocketHandler {
         if (!this.webSocketServers.length) {
             throw new Error('No WebSocket.Server have been set');
         }
-        // TODO - Fix indentation after PR is merged
         for (const server of this.webSocketServers) {
             server.on('connection', (client, req) => {
                 this.numConnected++;
@@ -190,6 +193,10 @@ class WebsocketHandler {
                         if (timestamps.length > this.MSG_RATE_LIMIT) {
                             logger_1.default.debug(`Rate limiting websocket client ${client['remoteAddress']}`);
                             client.close();
+                            return;
+                        }
+                        if (client.bufferedAmount > this.MAX_BUFFERED_AMOUNT) {
+                            client.terminate();
                             return;
                         }
                         const parsedMessage = JSON.parse(message);
@@ -247,10 +254,12 @@ class WebsocketHandler {
                                             else {
                                                 // tx.prevout is missing from transactions when in bitcoind mode
                                                 try {
-                                                    const fullTx = await transaction_utils_1.default.$getMempoolTransactionExtended(tx.txid, true);
-                                                    // HACK -- Ordpool: strip-path -- attach OTS-commit tristate.
-                                                    (0, ordpool_ots_flag_1.attachIsOtsCommit)(fullTx);
-                                                    response['tx'] = JSON.stringify(fullTx);
+                                                    const fullTx = await this.$lookupTrackedTx(client, trackTxid);
+                                                    if (fullTx) {
+                                                        // HACK -- Ordpool: strip-path -- attach OTS-commit tristate.
+                                                        (0, ordpool_ots_flag_1.attachIsOtsCommit)(fullTx);
+                                                        response['tx'] = JSON.stringify(fullTx);
+                                                    }
                                                 }
                                                 catch (e) {
                                                     logger_1.default.debug('Error finding transaction: ' + (e instanceof Error ? e.message : e));
@@ -259,13 +268,12 @@ class WebsocketHandler {
                                         }
                                         else {
                                             try {
-                                                // HACK -- Ordpool: a txid outside the mempool is looked up in Esplora
-                                                // holding a slot of the shared limiter, class tx; upstream line kept below.
-                                                // const fullTx = await transactionUtils.$getMempoolTransactionExtended(client['track-tx'], true);
-                                                const fullTx = await (0, esplora_proxy_limits_1.lookupTrackedTx)(client['esploraClient'], () => transaction_utils_1.default.$getMempoolTransactionExtended(client['track-tx'], true));
-                                                // HACK -- Ordpool: strip-path -- attach OTS-commit tristate.
-                                                (0, ordpool_ots_flag_1.attachIsOtsCommit)(fullTx);
-                                                response['tx'] = JSON.stringify(fullTx);
+                                                const fullTx = await this.$lookupTrackedTx(client, trackTxid);
+                                                if (fullTx) {
+                                                    // HACK -- Ordpool: strip-path -- attach OTS-commit tristate.
+                                                    (0, ordpool_ots_flag_1.attachIsOtsCommit)(fullTx);
+                                                    response['tx'] = JSON.stringify(fullTx);
+                                                }
                                             }
                                             catch (e) {
                                                 logger_1.default.debug('Error finding transaction. ' + (e instanceof Error ? e.message : e));
@@ -425,15 +433,14 @@ class WebsocketHandler {
                             }
                         }
                         if (parsedMessage && parsedMessage['track-mempool-block'] !== undefined) {
-                            if (Number.isInteger(parsedMessage['track-mempool-block']) && parsedMessage['track-mempool-block'] >= 0) {
-                                const index = parsedMessage['track-mempool-block'];
+                            const index = parsedMessage['track-mempool-block'];
+                            if (Number.isInteger(index) && index >= 0 && index < config_1.default.MEMPOOL.MEMPOOL_BLOCKS_AMOUNT) {
                                 client['track-mempool-block'] = index;
-                                const mBlocksWithTransactions = mempool_blocks_1.default.getMempoolBlocksWithTransactions();
-                                response['projected-block-transactions'] = JSON.stringify({
+                                response['projected-block-transactions'] = this.getCachedSnapshot(`projected-block-transactions-${index}`, () => ({
                                     index: index,
                                     sequence: this.mempoolSequence,
-                                    blockTransactions: (mBlocksWithTransactions[index]?.transactions || []).map(mempool_blocks_1.default.compressTx),
-                                });
+                                    blockTransactions: (mempool_blocks_1.default.getMempoolBlocksWithTransactions()[index]?.transactions || []).map(mempool_blocks_1.default.compressTx),
+                                }));
                             }
                             else {
                                 client['track-mempool-block'] = null;
@@ -442,7 +449,8 @@ class WebsocketHandler {
                         if (parsedMessage && parsedMessage['track-rbf'] !== undefined) {
                             if (['all', 'fullRbf'].includes(parsedMessage['track-rbf'])) {
                                 client['track-rbf'] = parsedMessage['track-rbf'];
-                                response['rbfLatest'] = JSON.stringify(rbf_cache_1.default.getRbfTrees(parsedMessage['track-rbf'] === 'fullRbf'));
+                                const fullRbf = parsedMessage['track-rbf'] === 'fullRbf';
+                                response['rbfLatest'] = this.getCachedSnapshot(`rbfLatest-${parsedMessage['track-rbf']}`, () => rbf_cache_1.default.getRbfTrees(fullRbf));
                             }
                             else {
                                 client['track-rbf'] = false;
@@ -497,11 +505,11 @@ class WebsocketHandler {
                         else if (parsedMessage['track-mempool'] === false) {
                             delete client['track-mempool'];
                         }
-                        if (parsedMessage && parsedMessage['track-stratum'] != null) {
+                        if (parsedMessage && parsedMessage['track-stratum'] !== undefined) {
                             if (parsedMessage['track-stratum'] === 'all' || typeof parsedMessage['track-stratum'] === 'number') {
                                 const sub = parsedMessage['track-stratum'];
                                 client['track-stratum'] = sub;
-                                response['stratumJobs'] = this.socketData['stratumJobs'];
+                                response['stratumJobs'] = JSON.stringify(stratum_1.default.getJobs());
                             }
                             else {
                                 client['track-stratum'] = false;
@@ -523,7 +531,6 @@ class WebsocketHandler {
         if (!this.webSocketServers.length) {
             throw new Error('No WebSocket.Server have been set');
         }
-        // TODO - Fix indentation after PR is merged
         for (const server of this.webSocketServers) {
             server.clients.forEach((client) => {
                 if (client.readyState !== WebSocket.OPEN) {
@@ -541,7 +548,6 @@ class WebsocketHandler {
         }
         this.updateSocketDataFields({ 'loadingIndicators': indicators });
         const response = JSON.stringify({ loadingIndicators: indicators });
-        // TODO - Fix indentation after PR is merged
         for (const server of this.webSocketServers) {
             server.clients.forEach((client) => {
                 if (client.readyState !== WebSocket.OPEN) {
@@ -557,7 +563,6 @@ class WebsocketHandler {
         }
         this.updateSocketDataFields({ 'conversions': conversionRates });
         const response = JSON.stringify({ conversions: conversionRates });
-        // TODO - Fix indentation after PR is merged
         for (const server of this.webSocketServers) {
             server.clients.forEach((client) => {
                 if (client.readyState !== WebSocket.OPEN) {
@@ -575,7 +580,6 @@ class WebsocketHandler {
         const response = JSON.stringify({
             'live-2h-chart': stats
         });
-        // TODO - Fix indentation after PR is merged
         for (const server of this.webSocketServers) {
             server.clients.forEach((client) => {
                 if (client.readyState !== WebSocket.OPEN) {
@@ -629,7 +633,6 @@ class WebsocketHandler {
             'blocks': (0, OrdpoolBlocksRepository_helper_1.mapCat21MintsToMinimal)(blocks_1.default.getBlocks()),
             'da': da?.previousTime ? da : undefined,
         });
-        // TODO - Fix indentation after PR is merged
         for (const server of this.webSocketServers) {
             server.clients.forEach((client) => {
                 if (client.readyState !== WebSocket.OPEN) {
@@ -712,6 +715,7 @@ class WebsocketHandler {
         if (mempool_1.default.isInSync()) {
             this.mempoolSequence++;
         }
+        this.snapshotCache = { serialized: {} };
         const replacedTransactions = [];
         for (const tx of newTransactions) {
             if (rbfTransactions[tx.txid]) {
@@ -759,7 +763,6 @@ class WebsocketHandler {
         // pre-compute new tracked outspends
         const outspendCache = {};
         const trackedTxs = new Set();
-        // TODO - Fix indentation after PR is merged
         for (const server of this.webSocketServers) {
             server.clients.forEach((client) => {
                 if (client['track-tx']) {
@@ -798,269 +801,271 @@ class WebsocketHandler {
             removed: websocketAccelerationDelta.filter(txid => !accelerations[txid]),
         };
         const cpfpUpdatesSent = new Set();
-        // TODO - Fix indentation after PR is merged
-        for (const server of this.webSocketServers) {
-            server.clients.forEach(async (client) => {
-                if (client.readyState !== WebSocket.OPEN) {
-                    return;
+        const clientResults = await Promise.allSettled(this.webSocketServers.flatMap((server) => Array.from(server.clients, async (client) => {
+            if (client.readyState !== WebSocket.OPEN) {
+                return;
+            }
+            const response = {};
+            if (client['want-stats']) {
+                response['mempoolInfo'] = getCachedResponse('mempoolInfo', mempoolInfo);
+                response['vBytesPerSecond'] = getCachedResponse('vBytesPerSecond', vBytesPerSecond);
+                response['transactions'] = getCachedResponse('transactions', latestTransactions);
+                if (da?.previousTime) {
+                    response['da'] = getCachedResponse('da', da);
                 }
-                const response = {};
-                if (client['want-stats']) {
-                    response['mempoolInfo'] = getCachedResponse('mempoolInfo', mempoolInfo);
-                    response['vBytesPerSecond'] = getCachedResponse('vBytesPerSecond', vBytesPerSecond);
-                    response['transactions'] = getCachedResponse('transactions', latestTransactions);
-                    if (da?.previousTime) {
-                        response['da'] = getCachedResponse('da', da);
-                    }
-                    response['fees'] = getCachedResponse('fees', recommendedFees);
-                }
-                if (client['want-mempool-blocks']) {
-                    response['mempool-blocks'] = getCachedResponse('mempool-blocks', mBlocks);
-                }
-                if (client['want-tomahawk']) {
-                    response['tomahawk'] = getCachedResponse('tomahawk', bitcoin_api_factory_1.default.getHealthStatus());
-                }
-                if (client['track-mempool-tx']) {
-                    const tx = newTransactions.find((t) => t.txid === client['track-mempool-tx']);
-                    if (tx) {
-                        if (config_1.default.MEMPOOL.BACKEND !== 'esplora') {
-                            try {
-                                const fullTx = await transaction_utils_1.default.$getMempoolTransactionExtended(tx.txid, true);
-                                response['tx'] = JSON.stringify(fullTx);
-                            }
-                            catch (e) {
-                                logger_1.default.debug('Error finding transaction in mempool: ' + (e instanceof Error ? e.message : e));
-                            }
+                response['fees'] = getCachedResponse('fees', recommendedFees);
+            }
+            if (client['want-mempool-blocks']) {
+                response['mempool-blocks'] = getCachedResponse('mempool-blocks', mBlocks);
+            }
+            if (client['want-tomahawk']) {
+                response['tomahawk'] = getCachedResponse('tomahawk', bitcoin_api_factory_1.default.getHealthStatus());
+            }
+            if (client['track-mempool-tx']) {
+                const tx = newTransactions.find((t) => t.txid === client['track-mempool-tx']);
+                if (tx) {
+                    if (config_1.default.MEMPOOL.BACKEND !== 'esplora') {
+                        try {
+                            const fullTx = await transaction_utils_1.default.$getMempoolTransactionExtended(tx.txid, true);
+                            response['tx'] = JSON.stringify(fullTx);
                         }
-                        else {
-                            response['tx'] = JSON.stringify(tx);
+                        catch (e) {
+                            logger_1.default.debug('Error finding transaction in mempool: ' + (e instanceof Error ? e.message : e));
                         }
-                        client['track-mempool-tx'] = null;
                     }
+                    else {
+                        response['tx'] = JSON.stringify(tx);
+                    }
+                    client['track-mempool-tx'] = null;
                 }
-                if (client['track-address']) {
-                    const newTransactions = Array.from(addressCache[client['track-address']]?.values() || []);
-                    const removedTransactions = Array.from(removedAddressCache[client['track-address']]?.values() || []);
+            }
+            if (client['track-address']) {
+                const newTransactions = Array.from(addressCache[client['track-address']]?.values() || []);
+                const removedTransactions = Array.from(removedAddressCache[client['track-address']]?.values() || []);
+                // txs may be missing prevouts in non-esplora backends
+                // so fetch the full transactions now
+                const fullTransactions = (config_1.default.MEMPOOL.BACKEND !== 'esplora') ? await this.getFullTransactions(newTransactions) : newTransactions;
+                if (removedTransactions.length) {
+                    response['address-removed-transactions'] = JSON.stringify(removedTransactions);
+                }
+                if (fullTransactions.length) {
+                    response['address-transactions'] = JSON.stringify(fullTransactions);
+                }
+            }
+            if (client['track-addresses']) {
+                const addressMap = {};
+                for (const [address, key] of Object.entries(client['track-addresses'] || {})) {
+                    const newTransactions = Array.from(addressCache[key]?.values() || []);
+                    const removedTransactions = Array.from(removedAddressCache[key]?.values() || []);
                     // txs may be missing prevouts in non-esplora backends
                     // so fetch the full transactions now
                     const fullTransactions = (config_1.default.MEMPOOL.BACKEND !== 'esplora') ? await this.getFullTransactions(newTransactions) : newTransactions;
-                    if (removedTransactions.length) {
-                        response['address-removed-transactions'] = JSON.stringify(removedTransactions);
-                    }
-                    if (fullTransactions.length) {
-                        response['address-transactions'] = JSON.stringify(fullTransactions);
-                    }
-                }
-                if (client['track-addresses']) {
-                    const addressMap = {};
-                    for (const [address, key] of Object.entries(client['track-addresses'] || {})) {
-                        const newTransactions = Array.from(addressCache[key]?.values() || []);
-                        const removedTransactions = Array.from(removedAddressCache[key]?.values() || []);
-                        // txs may be missing prevouts in non-esplora backends
-                        // so fetch the full transactions now
-                        const fullTransactions = (config_1.default.MEMPOOL.BACKEND !== 'esplora') ? await this.getFullTransactions(newTransactions) : newTransactions;
-                        if (fullTransactions?.length) {
-                            addressMap[address] = {
-                                mempool: fullTransactions,
-                                confirmed: [],
-                                removed: removedTransactions,
-                            };
-                        }
-                    }
-                    if (Object.keys(addressMap).length > 0) {
-                        client['track-addresses-updates'] =
-                            (client['track-addresses-updates'] || 0) + this.countAddressTransactions(addressMap);
-                        response['multi-address-transactions'] = JSON.stringify(addressMap);
-                    }
-                }
-                if (client['track-scriptpubkeys']) {
-                    const spkMap = {};
-                    for (const spk of client['track-scriptpubkeys'] || []) {
-                        const newTransactions = Array.from(addressCache[spk]?.values() || []);
-                        const removedTransactions = Array.from(removedAddressCache[spk]?.values() || []);
-                        // txs may be missing prevouts in non-esplora backends
-                        // so fetch the full transactions now
-                        const fullTransactions = (config_1.default.MEMPOOL.BACKEND !== 'esplora') ? await this.getFullTransactions(newTransactions) : newTransactions;
-                        if (fullTransactions?.length) {
-                            spkMap[spk] = {
-                                mempool: fullTransactions,
-                                confirmed: [],
-                                removed: removedTransactions,
-                            };
-                        }
-                    }
-                    if (Object.keys(spkMap).length > 0) {
-                        response['multi-scriptpubkey-transactions'] = JSON.stringify(spkMap);
-                    }
-                }
-                if (client['track-asset']) {
-                    const foundTransactions = [];
-                    newTransactions.forEach((tx) => {
-                        if (client['track-asset'] === common_1.Common.nativeAssetId) {
-                            if (tx.vin.some((vin) => !!vin.is_pegin)) {
-                                foundTransactions.push(tx);
-                                return;
-                            }
-                            if (tx.vout.some((vout) => !!vout.pegout)) {
-                                foundTransactions.push(tx);
-                            }
-                        }
-                        else {
-                            if (tx.vin.some((vin) => !!vin.issuance && vin.issuance.asset_id === client['track-asset'])) {
-                                foundTransactions.push(tx);
-                                return;
-                            }
-                            if (tx.vout.some((vout) => !!vout.asset && vout.asset === client['track-asset'])) {
-                                foundTransactions.push(tx);
-                            }
-                        }
-                    });
-                    if (foundTransactions.length) {
-                        response['address-transactions'] = JSON.stringify(foundTransactions);
-                    }
-                }
-                if (client['track-tx']) {
-                    const trackTxid = client['track-tx'];
-                    const outspends = outspendCache[trackTxid];
-                    if (outspends && Object.keys(outspends).length) {
-                        response['utxoSpent'] = JSON.stringify(outspends);
-                    }
-                    const rbfReplacedBy = rbfChanges.map[client['track-tx']] ? rbf_cache_1.default.getReplacedBy(client['track-tx']) : false;
-                    if (rbfReplacedBy) {
-                        response['rbfTransaction'] = JSON.stringify({
-                            txid: rbfReplacedBy,
-                        });
-                    }
-                    const rbfChange = rbfChanges.map[client['track-tx']];
-                    if (rbfChange) {
-                        response['rbfInfo'] = JSON.stringify(rbfChanges.trees[rbfChange]);
-                    }
-                    const mempoolTx = newMempool[trackTxid];
-                    if (mempoolTx && mempoolTx.position) {
-                        const positionData = {
-                            txid: trackTxid,
-                            position: {
-                                ...mempoolTx.position,
-                                accelerated: mempoolTx.acceleration || undefined,
-                                acceleratedBy: mempoolTx.acceleratedBy || undefined,
-                                acceleratedAt: mempoolTx.acceleratedAt || undefined,
-                                feeDelta: mempoolTx.feeDelta || undefined,
-                            },
-                            accelerationPositions: mempool_1.default.getAccelerationPositions(mempoolTx.txid),
+                    if (fullTransactions?.length) {
+                        addressMap[address] = {
+                            mempool: fullTransactions,
+                            confirmed: [],
+                            removed: removedTransactions,
                         };
-                        if (!mempoolTx.cpfpChecked && !mempoolTx.acceleration) {
+                    }
+                }
+                if (Object.keys(addressMap).length > 0) {
+                    client['track-addresses-updates'] =
+                        (client['track-addresses-updates'] || 0) + this.countAddressTransactions(addressMap);
+                    response['multi-address-transactions'] = JSON.stringify(addressMap);
+                }
+            }
+            if (client['track-scriptpubkeys']) {
+                const spkMap = {};
+                for (const spk of client['track-scriptpubkeys'] || []) {
+                    const newTransactions = Array.from(addressCache[spk]?.values() || []);
+                    const removedTransactions = Array.from(removedAddressCache[spk]?.values() || []);
+                    // txs may be missing prevouts in non-esplora backends
+                    // so fetch the full transactions now
+                    const fullTransactions = (config_1.default.MEMPOOL.BACKEND !== 'esplora') ? await this.getFullTransactions(newTransactions) : newTransactions;
+                    if (fullTransactions?.length || removedTransactions?.length) {
+                        spkMap[spk] = {
+                            mempool: fullTransactions,
+                            confirmed: [],
+                            removed: removedTransactions,
+                        };
+                    }
+                }
+                if (Object.keys(spkMap).length > 0) {
+                    response['multi-scriptpubkey-transactions'] = JSON.stringify(spkMap);
+                }
+            }
+            if (client['track-asset']) {
+                const foundTransactions = [];
+                newTransactions.forEach((tx) => {
+                    if (client['track-asset'] === common_1.Common.nativeAssetId) {
+                        if (tx.vin.some((vin) => !!vin.is_pegin)) {
+                            foundTransactions.push(tx);
+                            return;
+                        }
+                        if (tx.vout.some((vout) => !!vout.pegout)) {
+                            foundTransactions.push(tx);
+                        }
+                    }
+                    else {
+                        if (tx.vin.some((vin) => !!vin.issuance && vin.issuance.asset_id === client['track-asset'])) {
+                            foundTransactions.push(tx);
+                            return;
+                        }
+                        if (tx.vout.some((vout) => !!vout.asset && vout.asset === client['track-asset'])) {
+                            foundTransactions.push(tx);
+                        }
+                    }
+                });
+                if (foundTransactions.length) {
+                    response['address-transactions'] = JSON.stringify(foundTransactions);
+                }
+            }
+            if (client['track-tx']) {
+                const trackTxid = client['track-tx'];
+                const outspends = outspendCache[trackTxid];
+                if (outspends && Object.keys(outspends).length) {
+                    response['utxoSpent'] = JSON.stringify(outspends);
+                }
+                const rbfReplacedBy = rbfChanges.map[client['track-tx']] ? rbf_cache_1.default.getReplacedBy(client['track-tx']) : false;
+                if (rbfReplacedBy) {
+                    response['rbfTransaction'] = JSON.stringify({
+                        txid: rbfReplacedBy,
+                    });
+                }
+                const rbfChange = rbfChanges.map[client['track-tx']];
+                if (rbfChange) {
+                    response['rbfInfo'] = JSON.stringify(rbfChanges.trees[rbfChange]);
+                }
+                const mempoolTx = newMempool[trackTxid];
+                if (mempoolTx && mempoolTx.position) {
+                    const positionData = {
+                        txid: trackTxid,
+                        position: {
+                            ...mempoolTx.position,
+                            accelerated: mempoolTx.acceleration || undefined,
+                            acceleratedBy: mempoolTx.acceleratedBy || undefined,
+                            acceleratedAt: mempoolTx.acceleratedAt || undefined,
+                            feeDelta: mempoolTx.feeDelta || undefined,
+                        },
+                        accelerationPositions: mempool_1.default.getAccelerationPositions(mempoolTx.txid),
+                    };
+                    if (!mempoolTx.cpfpChecked && !mempoolTx.acceleration) {
+                        (0, cpfp_1.calculateMempoolTxCpfp)(mempoolTx, newMempool);
+                    }
+                    if (mempoolTx.cpfpDirty) {
+                        const cpfp = {
+                            ancestors: mempoolTx.ancestors || [],
+                            bestDescendant: mempoolTx.bestDescendant || null,
+                            descendants: mempoolTx.descendants,
+                            effectiveFeePerVsize: mempoolTx.effectiveFeePerVsize,
+                            sigops: mempoolTx.sigops,
+                            adjustedVsize: mempoolTx.adjustedVsize,
+                            acceleration: mempoolTx.acceleration,
+                        };
+                        if (config_1.default.MEMPOOL.CLUSTER_MEMPOOL && mempoolTx.clusterId != null) {
+                            const cluster = mempool_2.default.clusterMempool?.getClusterForApi(mempoolTx.txid);
+                            if (cluster) {
+                                cpfp.cluster = cluster;
+                            }
+                        }
+                        positionData['cpfp'] = cpfp;
+                        cpfpUpdatesSent.add(trackTxid);
+                    }
+                    response['txPosition'] = JSON.stringify(positionData);
+                }
+            }
+            if (client['track-txs']) {
+                const txids = client['track-txs'];
+                const txs = {};
+                for (const txid of txids) {
+                    const txInfo = {};
+                    let txHasInfo = false;
+                    const outspends = outspendCache[txid];
+                    if (outspends && Object.keys(outspends).length) {
+                        txInfo.utxoSpent = outspends;
+                        txHasInfo = true;
+                    }
+                    const replacedBy = rbfChanges.map[txid] ? rbf_cache_1.default.getReplacedBy(txid) : false;
+                    if (replacedBy) {
+                        txInfo.replacedBy = replacedBy;
+                        txHasInfo = true;
+                    }
+                    const mempoolTx = newMempool[txid];
+                    if (mempoolTx && mempoolTx.position) {
+                        txInfo.position = {
+                            ...mempoolTx.position,
+                            accelerated: mempoolTx.acceleration || undefined,
+                            acceleratedBy: mempoolTx.acceleratedBy || undefined,
+                            acceleratedAt: mempoolTx.acceleratedAt || undefined,
+                            feeDelta: mempoolTx.feeDelta || undefined,
+                        };
+                        if (!mempoolTx.cpfpChecked) {
                             (0, cpfp_1.calculateMempoolTxCpfp)(mempoolTx, newMempool);
                         }
                         if (mempoolTx.cpfpDirty) {
-                            const cpfp = {
-                                ancestors: mempoolTx.ancestors || [],
+                            txInfo.cpfp = {
+                                ancestors: mempoolTx.ancestors,
                                 bestDescendant: mempoolTx.bestDescendant || null,
                                 descendants: mempoolTx.descendants,
                                 effectiveFeePerVsize: mempoolTx.effectiveFeePerVsize,
                                 sigops: mempoolTx.sigops,
                                 adjustedVsize: mempoolTx.adjustedVsize,
-                                acceleration: mempoolTx.acceleration,
                             };
                             if (config_1.default.MEMPOOL.CLUSTER_MEMPOOL && mempoolTx.clusterId != null) {
                                 const cluster = mempool_2.default.clusterMempool?.getClusterForApi(mempoolTx.txid);
                                 if (cluster) {
-                                    cpfp.cluster = cluster;
+                                    txInfo.cpfp.cluster = cluster;
                                 }
                             }
-                            positionData['cpfp'] = cpfp;
-                            cpfpUpdatesSent.add(trackTxid);
+                            cpfpUpdatesSent.add(txid);
                         }
-                        response['txPosition'] = JSON.stringify(positionData);
+                        txHasInfo = true;
+                    }
+                    if (txHasInfo) {
+                        txs[txid] = txInfo;
                     }
                 }
-                if (client['track-txs']) {
-                    const txids = client['track-txs'];
-                    const txs = {};
-                    for (const txid of txids) {
-                        const txInfo = {};
-                        let txHasInfo = false;
-                        const outspends = outspendCache[txid];
-                        if (outspends && Object.keys(outspends).length) {
-                            txInfo.utxoSpent = outspends;
-                            txHasInfo = true;
-                        }
-                        const replacedBy = rbfChanges.map[txid] ? rbf_cache_1.default.getReplacedBy(txid) : false;
-                        if (replacedBy) {
-                            txInfo.replacedBy = replacedBy;
-                            txHasInfo = true;
-                        }
-                        const mempoolTx = newMempool[txid];
-                        if (mempoolTx && mempoolTx.position) {
-                            txInfo.position = {
-                                ...mempoolTx.position,
-                                accelerated: mempoolTx.acceleration || undefined,
-                                acceleratedBy: mempoolTx.acceleratedBy || undefined,
-                                acceleratedAt: mempoolTx.acceleratedAt || undefined,
-                                feeDelta: mempoolTx.feeDelta || undefined,
-                            };
-                            if (!mempoolTx.cpfpChecked) {
-                                (0, cpfp_1.calculateMempoolTxCpfp)(mempoolTx, newMempool);
-                            }
-                            if (mempoolTx.cpfpDirty) {
-                                txInfo.cpfp = {
-                                    ancestors: mempoolTx.ancestors,
-                                    bestDescendant: mempoolTx.bestDescendant || null,
-                                    descendants: mempoolTx.descendants,
-                                    effectiveFeePerVsize: mempoolTx.effectiveFeePerVsize,
-                                    sigops: mempoolTx.sigops,
-                                    adjustedVsize: mempoolTx.adjustedVsize,
-                                };
-                                if (config_1.default.MEMPOOL.CLUSTER_MEMPOOL && mempoolTx.clusterId != null) {
-                                    const cluster = mempool_2.default.clusterMempool?.getClusterForApi(mempoolTx.txid);
-                                    if (cluster) {
-                                        txInfo.cpfp.cluster = cluster;
-                                    }
-                                }
-                                cpfpUpdatesSent.add(txid);
-                            }
-                            txHasInfo = true;
-                        }
-                        if (txHasInfo) {
-                            txs[txid] = txInfo;
-                        }
-                    }
-                    if (Object.keys(txs).length) {
-                        client['track-txs-updates'] = (client['track-txs-updates'] || 0) + Object.keys(txs).length;
-                        response['tracked-txs'] = JSON.stringify(txs);
-                    }
+                if (Object.keys(txs).length) {
+                    client['track-txs-updates'] = (client['track-txs-updates'] || 0) + Object.keys(txs).length;
+                    response['tracked-txs'] = JSON.stringify(txs);
                 }
-                if (client['track-mempool-block'] >= 0 && mempool_1.default.isInSync()) {
-                    const index = client['track-mempool-block'];
-                    if (mBlockDeltas[index]) {
-                        response['projected-block-transactions'] = getCachedResponse(`projected-block-transactions-${index}`, {
-                            index: index,
-                            sequence: this.mempoolSequence,
-                            delta: mBlockDeltas[index],
-                        });
-                    }
+            }
+            if (client['track-mempool-block'] >= 0 && mempool_1.default.isInSync()) {
+                const index = client['track-mempool-block'];
+                if (mBlockDeltas[index]) {
+                    response['projected-block-transactions'] = getCachedResponse(`projected-block-transactions-${index}`, {
+                        index: index,
+                        sequence: this.mempoolSequence,
+                        delta: mBlockDeltas[index],
+                    });
                 }
-                if (client['track-rbf'] === 'all' && rbfReplacements) {
-                    response['rbfLatest'] = getCachedResponse('rbfLatest', rbfReplacements);
-                }
-                else if (client['track-rbf'] === 'fullRbf' && fullRbfReplacements) {
-                    response['rbfLatest'] = getCachedResponse('fullrbfLatest', fullRbfReplacements);
-                }
-                if (client['track-rbf-summary'] && rbfSummary) {
-                    response['rbfLatestSummary'] = getCachedResponse('rbfLatestSummary', rbfSummary);
-                }
-                if (client['track-mempool-txids']) {
-                    response['mempool-txids'] = getCachedResponse('mempool-txids', mempoolDeltaTxids);
-                }
-                if (client['track-mempool']) {
-                    response['mempool-transactions'] = getCachedResponse('mempool-transactions', mempoolDelta);
-                }
-                if (client['track-accelerations'] && (accelerationUpdate.added.length || accelerationUpdate.removed.length)) {
-                    response['accelerations'] = getCachedResponse('accelerations', accelerationUpdate);
-                }
-                if (Object.keys(response).length) {
-                    this.send(client, this.serializeResponse(response));
-                }
-            });
+            }
+            if (client['track-rbf'] === 'all' && rbfReplacements) {
+                response['rbfLatest'] = getCachedResponse('rbfLatest', rbfReplacements);
+            }
+            else if (client['track-rbf'] === 'fullRbf' && fullRbfReplacements) {
+                response['rbfLatest'] = getCachedResponse('fullrbfLatest', fullRbfReplacements);
+            }
+            if (client['track-rbf-summary'] && rbfSummary) {
+                response['rbfLatestSummary'] = getCachedResponse('rbfLatestSummary', rbfSummary);
+            }
+            if (client['track-mempool-txids']) {
+                response['mempool-txids'] = getCachedResponse('mempool-txids', mempoolDeltaTxids);
+            }
+            if (client['track-mempool']) {
+                response['mempool-transactions'] = getCachedResponse('mempool-transactions', mempoolDelta);
+            }
+            if (client['track-accelerations'] && (accelerationUpdate.added.length || accelerationUpdate.removed.length)) {
+                response['accelerations'] = getCachedResponse('accelerations', accelerationUpdate);
+            }
+            if (Object.keys(response).length) {
+                this.send(client, this.serializeResponse(response));
+            }
+        })));
+        for (const result of clientResults) {
+            if (result.status === 'rejected') {
+                logger_1.default.err(`Error sending mempool update to websocket client: ${result.reason instanceof Error ? result.reason.message : result.reason}`);
+            }
         }
         for (const txid of cpfpUpdatesSent) {
             if (newMempool[txid]) {
@@ -1099,6 +1104,7 @@ class WebsocketHandler {
         if (mempool_1.default.isInSync()) {
             this.mempoolSequence++;
         }
+        this.snapshotCache = { serialized: {} };
         const replacedTransactions = [];
         for (const txid of Object.keys(rbfTransactions)) {
             for (const replaced of rbfTransactions[txid].replaced) {
@@ -1128,7 +1134,6 @@ class WebsocketHandler {
             }
             return responseCache[key];
         }
-        // TODO - Fix indentation after PR is merged
         for (const server of this.webSocketServers) {
             server.clients.forEach((client) => {
                 if (client.readyState !== WebSocket.OPEN) {
@@ -1237,6 +1242,14 @@ class WebsocketHandler {
                     for (const spk of client['track-scriptpubkeys'] || []) {
                         const fullTransactions = Array.from(addressCache[spk]?.values() || []);
                         if (fullTransactions?.length) {
+                            fullTransactions.forEach((tx) => {
+                                tx.status = {
+                                    confirmed: true,
+                                    block_height: block.height,
+                                    block_hash: block.id,
+                                    block_time: block.timestamp,
+                                };
+                            });
                             spkMap[spk] = {
                                 mempool: [],
                                 confirmed: fullTransactions,
@@ -1318,7 +1331,6 @@ class WebsocketHandler {
         }
     }
     handleNewStratumJob(job) {
-        this.updateSocketDataFields({ 'stratumJobs': stratum_1.default.getJobs() });
         for (const server of this.webSocketServers) {
             server.clients.forEach((client) => {
                 if (client.readyState !== WebSocket.OPEN) {
@@ -1331,6 +1343,61 @@ class WebsocketHandler {
                 }
             });
         }
+    }
+    getCachedSnapshot(key, build) {
+        const mBlocks = mempool_blocks_1.default.getMempoolBlocksWithTransactions();
+        const rbfRevision = rbf_cache_1.default.getRevision();
+        if (this.snapshotCache.blocks !== mBlocks || this.snapshotCache.sequence !== this.mempoolSequence || this.snapshotCache.rbfRevision !== rbfRevision) {
+            this.snapshotCache = { blocks: mBlocks, sequence: this.mempoolSequence, rbfRevision, serialized: {} };
+        }
+        if (this.snapshotCache.serialized[key] === undefined) {
+            this.snapshotCache.serialized[key] = JSON.stringify(build());
+        }
+        return this.snapshotCache.serialized[key];
+    }
+    $lookupTrackedTx(client, txid) {
+        const pending = client['track-tx-lookup'];
+        if (pending?.txid === txid) {
+            return pending.request;
+        }
+        const isWaiting = (waiter) => waiter.readyState === WebSocket.OPEN && waiter['track-tx'] === txid;
+        // HACK -- Ordpool: each client waits for the lookup holding a slot of the shared limiter,
+        // class tx (esplora-proxy-limits.ts); upstream: `.then(() => {`
+        const request = (pending ? pending.request.catch(() => null) : Promise.resolve(null)).then(() => (0, esplora_proxy_limits_1.lookupTrackedTx)(client['esploraClient'], async () => {
+            if (client['track-tx-lookup'] !== entry || !isWaiting(client)) {
+                return null;
+            }
+            let lookup = this.trackedTxLookups.get(txid);
+            if (!lookup) {
+                const clients = new Set();
+                const release = () => {
+                    if (this.trackedTxLookups.get(txid)?.clients === clients) {
+                        this.trackedTxLookups.delete(txid);
+                    }
+                };
+                lookup = {
+                    clients,
+                    request: this.trackedTxLookupLimiter(() => {
+                        if (!Array.from(clients).some(isWaiting)) {
+                            release();
+                            return null;
+                        }
+                        return transaction_utils_1.default.$getMempoolTransactionExtended(txid, true);
+                    }).finally(release),
+                };
+                this.trackedTxLookups.set(txid, lookup);
+            }
+            lookup.clients.add(client);
+            return lookup.request;
+        }));
+        const entry = { txid, request };
+        client['track-tx-lookup'] = entry;
+        request.catch(() => null).finally(() => {
+            if (client['track-tx-lookup'] === entry) {
+                delete client['track-tx-lookup'];
+            }
+        });
+        return request;
     }
     send(client, data) {
         if (client.bufferedAmount > this.MAX_BUFFERED_AMOUNT) {

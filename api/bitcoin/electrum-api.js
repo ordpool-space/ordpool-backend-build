@@ -72,14 +72,8 @@ class BitcoindElectrsApi extends bitcoin_api_1.default {
             loading_indicators_1.default.setProgress('address-' + address, 0);
             const transactions = [];
             const history = await this.$getScriptHashHistory(addressInfo.scriptPubKey);
-            history.sort((a, b) => (b.height || 9999999) - (a.height || 9999999));
-            let startingIndex = 0;
-            if (lastSeenTxId) {
-                const pos = history.findIndex((historicalTx) => historicalTx.tx_hash === lastSeenTxId);
-                if (pos) {
-                    startingIndex = pos + 1;
-                }
-            }
+            this.sortHistory(history);
+            const startingIndex = history.findIndex((historicalTx) => historicalTx.tx_hash === lastSeenTxId) + 1;
             const endIndex = Math.min(startingIndex + 10, history.length);
             for (let i = startingIndex; i < endIndex; i++) {
                 const tx = await this.$getRawTransaction(history[i].tx_hash, false, true);
@@ -95,11 +89,12 @@ class BitcoindElectrsApi extends bitcoin_api_1.default {
     }
     async $getScriptHash(scripthash) {
         try {
-            const balance = await this.electrumClient.blockchainScripthash_getBalance(scripthash);
-            let history = memory_cache_1.default.get('Scripthash_getHistory', scripthash);
+            const electrumScripthash = this.reverseHex(scripthash);
+            const balance = await this.electrumClient.blockchainScripthash_getBalance(electrumScripthash);
+            let history = memory_cache_1.default.get('Scripthash_getHistory', electrumScripthash);
             if (!history) {
-                history = await this.electrumClient.blockchainScripthash_getHistory(scripthash);
-                memory_cache_1.default.set('Scripthash_getHistory', scripthash, history, 2);
+                history = await this.electrumClient.blockchainScripthash_getHistory(electrumScripthash);
+                memory_cache_1.default.set('Scripthash_getHistory', electrumScripthash, history, 2);
             }
             const unconfirmed = history ? history.filter((h) => h.fee).length : 0;
             return {
@@ -131,29 +126,24 @@ class BitcoindElectrsApi extends bitcoin_api_1.default {
         if (!addressInfo || !addressInfo.isvalid) {
             throw new Error('Invalid Bitcoin address');
         }
-        const scripthash = this.encodeScriptHash(addressInfo.scriptPubKey);
+        const scripthash = this.sha256Script(addressInfo.scriptPubKey);
         return this.$getScriptHashUtxos(scripthash);
     }
     async $getScriptHashTransactions(scripthash, lastSeenTxId) {
         try {
             loading_indicators_1.default.setProgress('address-' + scripthash, 0);
+            const electrumScripthash = this.reverseHex(scripthash);
             const transactions = [];
-            let history = memory_cache_1.default.get('Scripthash_getHistory', scripthash);
+            let history = memory_cache_1.default.get('Scripthash_getHistory', electrumScripthash);
             if (!history) {
-                history = await this.electrumClient.blockchainScripthash_getHistory(scripthash);
-                memory_cache_1.default.set('Scripthash_getHistory', scripthash, history, 2);
+                history = await this.electrumClient.blockchainScripthash_getHistory(electrumScripthash);
+                memory_cache_1.default.set('Scripthash_getHistory', electrumScripthash, history, 2);
             }
             if (!history) {
                 throw new Error('failed to get scripthash history');
             }
-            history.sort((a, b) => (b.height || 9999999) - (a.height || 9999999));
-            let startingIndex = 0;
-            if (lastSeenTxId) {
-                const pos = history.findIndex((historicalTx) => historicalTx.tx_hash === lastSeenTxId);
-                if (pos) {
-                    startingIndex = pos + 1;
-                }
-            }
+            this.sortHistory(history);
+            const startingIndex = history.findIndex((historicalTx) => historicalTx.tx_hash === lastSeenTxId) + 1;
             const endIndex = Math.min(startingIndex + 10, history.length);
             for (let i = startingIndex; i < endIndex; i++) {
                 const tx = await this.$getRawTransaction(history[i].tx_hash, false, true);
@@ -169,7 +159,7 @@ class BitcoindElectrsApi extends bitcoin_api_1.default {
     }
     /** @asyncUnsafe */
     async $getScriptHashUtxos(scripthash) {
-        const utxos = await this.$getScriptHashUnspent(scripthash);
+        const utxos = await this.$getScriptHashUnspent(this.reverseHex(scripthash));
         const result = [];
         for (const utxo of utxos) {
             if (utxo.height === 0) {
@@ -224,9 +214,17 @@ class BitcoindElectrsApi extends bitcoin_api_1.default {
             return history;
         });
     }
+    sortHistory(history) {
+        history.sort((a, b) => (b.height > 0 ? b.height : Number.MAX_SAFE_INTEGER) - (a.height > 0 ? a.height : Number.MAX_SAFE_INTEGER));
+    }
+    sha256Script(scriptPubKey) {
+        return crypto_js_1.default.enc.Hex.stringify(crypto_js_1.default.SHA256(crypto_js_1.default.enc.Hex.parse(scriptPubKey)));
+    }
+    reverseHex(hex) {
+        return hex.match(/.{2}/g)?.reverse().join('') ?? '';
+    }
     encodeScriptHash(scriptPubKey) {
-        const addrScripthash = crypto_js_1.default.enc.Hex.stringify(crypto_js_1.default.SHA256(crypto_js_1.default.enc.Hex.parse(scriptPubKey)));
-        return addrScripthash.match(/.{2}/g).reverse().join('');
+        return this.reverseHex(this.sha256Script(scriptPubKey));
     }
 }
 exports.default = BitcoindElectrsApi;

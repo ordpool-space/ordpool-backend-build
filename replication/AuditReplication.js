@@ -11,6 +11,7 @@ const replicator_1 = require("./replicator");
 const config_1 = __importDefault(require("../config"));
 const common_1 = require("../api/common");
 const blocks_1 = __importDefault(require("../api/blocks"));
+const mining_1 = __importDefault(require("../api/mining/mining"));
 const BATCH_SIZE = 16;
 /**
  * Syncs missing block template and audit data from trusted servers
@@ -25,30 +26,38 @@ class AuditReplication {
             return;
         }
         if (this.inProgress) {
-            logger_1.default.info(`AuditReplication sync already in progress`, 'Replication');
+            logger_1.default.info(`AuditReplication sync already in progress`, logger_1.default.tags.replication);
             return;
         }
         this.inProgress = true;
-        const missingAudits = await this.$getMissingAuditBlocks();
-        logger_1.default.debug(`Fetching missing audit data for ${missingAudits.length} blocks from trusted servers`, 'Replication');
-        let totalSynced = 0;
-        let totalMissed = 0;
-        let loggerTimer = Date.now();
-        // process missing audits in batches of BATCH_SIZE
-        for (let i = 0; i < missingAudits.length; i += BATCH_SIZE) {
-            const slice = missingAudits.slice(i, i + BATCH_SIZE);
-            const results = await Promise.all(slice.map(hash => this.$syncAudit(hash)));
-            const synced = results.reduce((total, status) => status ? total + 1 : total, 0);
-            totalSynced += synced;
-            totalMissed += (slice.length - synced);
-            if (Date.now() - loggerTimer > 10000) {
-                loggerTimer = Date.now();
-                logger_1.default.info(`Found ${totalSynced} / ${totalSynced + totalMissed} of ${missingAudits.length} missing audits`, 'Replication');
+        try {
+            const missingAudits = await this.$getMissingAuditBlocks();
+            logger_1.default.debug(`Fetching missing audit data for ${missingAudits.length} blocks from trusted servers`, logger_1.default.tags.replication);
+            let totalSynced = 0;
+            let totalMissed = 0;
+            let loggerTimer = Date.now();
+            // process missing audits in batches of BATCH_SIZE
+            for (let i = 0; i < missingAudits.length; i += BATCH_SIZE) {
+                const slice = missingAudits.slice(i, i + BATCH_SIZE);
+                const results = await Promise.all(slice.map(hash => this.$syncAudit(hash)));
+                const synced = results.reduce((total, status) => status ? total + 1 : total, 0);
+                totalSynced += synced;
+                totalMissed += (slice.length - synced);
+                if (Date.now() - loggerTimer > 10000) {
+                    loggerTimer = Date.now();
+                    logger_1.default.info(`Found ${totalSynced} / ${totalSynced + totalMissed} of ${missingAudits.length} missing audits`, logger_1.default.tags.replication);
+                }
+                await common_1.Common.sleep$(1000);
             }
-            await common_1.Common.sleep$(1000);
+            logger_1.default.debug(`Fetched ${totalSynced} audits, ${totalMissed} still missing`, logger_1.default.tags.replication);
+            if (totalSynced > 0) {
+                // imported audits carry match_rate and expected_fees, which the pools stats averages read
+                void mining_1.default.$rebuildPoolsStatsCache();
+            }
         }
-        logger_1.default.debug(`Fetched ${totalSynced} audits, ${totalMissed} still missing`, 'Replication');
-        this.inProgress = false;
+        finally {
+            this.inProgress = false;
+        }
     }
     /** @asyncUnsafe */
     async $syncAudit(hash) {
@@ -62,7 +71,7 @@ class AuditReplication {
         if (syncResult) {
             if (syncResult.data?.template?.length) {
                 await this.$saveAuditData(hash, syncResult.data);
-                logger_1.default.info(`Imported audit data from ${syncResult.server} for block ${syncResult.data.height} (${hash})`);
+                logger_1.default.info(`Imported audit data from ${syncResult.server} for block ${syncResult.data.height} (${hash})`, logger_1.default.tags.replication);
                 success = true;
             }
             if (!syncResult.data && !syncResult.exists) {
@@ -89,7 +98,7 @@ class AuditReplication {
             return rows.map(row => row.hash);
         }
         catch (e) {
-            logger_1.default.err(`Cannot fetch missing audit blocks from db. Reason: ` + (e instanceof Error ? e.message : e));
+            logger_1.default.err(`Cannot fetch missing audit blocks from db. Reason: ` + (e instanceof Error ? e.message : e), logger_1.default.tags.replication);
             throw e;
         }
     }

@@ -102,14 +102,12 @@ class Indexer {
             }
         }
         this.tasksScheduled[task] = setTimeout(async () => {
+            delete this.tasksScheduled[task];
             try {
                 await this.runSingleTask(task);
             }
             catch (e) {
                 logger_1.default.err(`Unexpected error in scheduled task ${task}: ` + (e instanceof Error ? e.message : e));
-            }
-            finally {
-                clearTimeout(this.tasksScheduled[task]);
             }
         }, timeout);
     }
@@ -130,7 +128,7 @@ class Indexer {
             switch (task) {
                 case 'blocksPrices':
                     {
-                        if (!['testnet', 'signet', 'testnet4', 'regtest'].includes(config_1.default.MEMPOOL.NETWORK) && config_1.default.FIAT_PRICE.ENABLED) {
+                        if (common_1.Common.blockPricesIndexingEnabled()) {
                             let latestPriceId;
                             try {
                                 latestPriceId = await PricesRepository_1.default.$getLatestPriceId();
@@ -157,6 +155,17 @@ class Indexer {
                         }
                         catch (e) {
                             logger_1.default.debug(`failed to index coinstatsindex: ` + (e instanceof Error ? e.message : e));
+                        }
+                    }
+                    break;
+                case 'poolsStats':
+                    {
+                        logger_1.default.debug('Syncing pools stats');
+                        try {
+                            await mining_1.default.$rebuildPoolsStatsCache();
+                        }
+                        catch (e) {
+                            logger_1.default.debug('failed to sync pools stats cache: ' + (e instanceof Error ? e.message : e));
                         }
                     }
                     break;
@@ -218,8 +227,12 @@ class Indexer {
             await step('AccelerationRepository.$indexPastAccelerations', () => AccelerationRepository_1.default.$indexPastAccelerations());
             await step('BlocksAuditsRepository.$migrateAuditsV0toV1', () => BlocksAuditsRepository_1.default.$migrateAuditsV0toV1());
             await step('BlocksRepository.$migrateBlocks', () => BlocksRepository_1.default.$migrateBlocks());
+            /* HACK -- Ordpool: off. flag_values.flag_value is BIGINT UNSIGNED (64 bits), ordpool flags reach bit 82, and the run reads the summaries of every block
+            void blocks.$generateFlagValuesDatabase();
+            */
             // do not wait for classify blocks to finish
             void step('blocks.$classifyBlocks', () => blocks_1.default.$classifyBlocks());
+            void step('blocks.$updateBlocksMissingBip54Tag', () => blocks_1.default.$updateBlocksMissingBip54Tag());
             runSuccessful = true;
         }
         catch (e) {

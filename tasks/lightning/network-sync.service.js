@@ -51,6 +51,7 @@ class NetworkSyncService {
         catch (e) {
             logger_1.default.err(`$runTasks() error: ${e instanceof Error ? e.message : e}`, logger_1.default.tags.ln);
         }
+        nodes_api_1.default.invalidateNodesISPRanking();
         setTimeout(() => { void this.$runTasks(); }, Math.max(1, (1000 * config_1.default.LIGHTNING.GRAPH_REFRESH_INTERVAL) - (Date.now() - taskStartTime)));
     }
     /**

@@ -35,7 +35,8 @@ class CoinbaseApi {
                 if (priceHistory[price[0]] === undefined) {
                     priceHistory[price[0]] = price_updater_1.default.getEmptyPricesObj();
                 }
-                priceHistory[price[0]][currency] = price[4];
+                // Candles are [time, low, high, open, close, volume]. The open is the price at `time`
+                priceHistory[price[0]][currency] = price[3];
             }
         }
         return priceHistory;

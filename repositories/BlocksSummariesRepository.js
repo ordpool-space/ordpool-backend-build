@@ -74,7 +74,7 @@ class BlocksSummariesRepository {
         }
         return undefined;
     }
-    /** @asyncSafe */
+    /** @asyncUnsafe */
     async $getIndexedSummariesId() {
         try {
             const [rows] = await database_1.default.query(`SELECT id from blocks_summaries`);
@@ -82,43 +82,8 @@ class BlocksSummariesRepository {
         }
         catch (e) {
             logger_1.default.err(`Cannot get block summaries id list. Reason: ` + (e instanceof Error ? e.message : e));
+            throw e;
         }
-        return [];
-    }
-    /** @asyncSafe */
-    async $getSummariesWithVersion(version) {
-        try {
-            const [rows] = await database_1.default.query(`
-        SELECT
-          height,
-          id
-        FROM blocks_summaries
-        WHERE version = ?
-        ORDER BY height DESC;`, [version]);
-            return rows;
-        }
-        catch (e) {
-            logger_1.default.err(`Cannot get block summaries with version. Reason: ` + (e instanceof Error ? e.message : e));
-        }
-        return [];
-    }
-    /** @asyncSafe */
-    async $getTemplatesWithVersion(version) {
-        try {
-            const [rows] = await database_1.default.query(`
-        SELECT
-          blocks_summaries.height as height,
-          blocks_templates.id as id
-        FROM blocks_templates
-        JOIN blocks_summaries ON blocks_templates.id = blocks_summaries.id
-        WHERE blocks_templates.version = ?
-        ORDER BY height DESC;`, [version]);
-            return rows;
-        }
-        catch (e) {
-            logger_1.default.err(`Cannot get block summaries with version. Reason: ` + (e instanceof Error ? e.message : e));
-        }
-        return [];
     }
     /** @asyncSafe */
     async $getSummariesBelowVersion(version) {
@@ -206,6 +171,32 @@ class BlocksSummariesRepository {
             logger_1.default.err(`Cannot check if block summary is indexed. Reason: ` + (e instanceof Error ? e.message : e));
         }
         return false;
+    }
+    /** @asyncSafe */
+    async $getTipIndexed() {
+        if (!common_1.Common.blocksSummariesIndexingEnabled()) {
+            return null;
+        }
+        try {
+            const [row] = await database_1.default.query('SELECT MAX(height) as tip FROM blocks_summaries WHERE version >= 1');
+            if (row !== null && row.length > 0) {
+                return row[0].tip;
+            }
+        }
+        catch (e) {
+            logger_1.default.err(`Cannot get latest block summary. Reason: ` + (e instanceof Error ? e.message : e));
+        }
+        return null;
+    }
+    async $getSummariesBetweenHeights(startHeight, latestHeight) {
+        try {
+            const [rows] = await database_1.default.query(`SELECT bs.height, bs.transactions, UNIX_TIMESTAMP(b.blockTimestamp) as timestamp FROM blocks_summaries bs JOIN blocks b ON bs.id = b.hash WHERE bs.height <= ? AND bs.height > ? AND b.stale = 0 AND bs.version >= 1 ORDER BY height DESC`, [startHeight, latestHeight]);
+            return rows;
+        }
+        catch (e) {
+            logger_1.default.err(`Cannot get blocks between ${startHeight} and ${latestHeight}. Reason: ` + (e instanceof Error ? e.message : e));
+            throw e;
+        }
     }
 }
 exports.default = new BlocksSummariesRepository();

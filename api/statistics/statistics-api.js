@@ -295,7 +295,7 @@ class StatisticsApi {
         }
         catch (e) {
             logger_1.default.err('$list2H() error' + (e instanceof Error ? e.message : e));
-            return [];
+            throw e;
         }
     }
     async $list24H() {
@@ -306,7 +306,7 @@ class StatisticsApi {
         }
         catch (e) {
             logger_1.default.err('$list24h() error' + (e instanceof Error ? e.message : e));
-            return [];
+            throw e;
         }
     }
     async $list1W() {
@@ -317,7 +317,7 @@ class StatisticsApi {
         }
         catch (e) {
             logger_1.default.err('$list1W() error' + (e instanceof Error ? e.message : e));
-            return [];
+            throw e;
         }
     }
     async $list1M() {
@@ -328,7 +328,7 @@ class StatisticsApi {
         }
         catch (e) {
             logger_1.default.err('$list1M() error' + (e instanceof Error ? e.message : e));
-            return [];
+            throw e;
         }
     }
     async $list3M() {
@@ -339,7 +339,7 @@ class StatisticsApi {
         }
         catch (e) {
             logger_1.default.err('$list3M() error' + (e instanceof Error ? e.message : e));
-            return [];
+            throw e;
         }
     }
     async $list6M() {
@@ -350,7 +350,7 @@ class StatisticsApi {
         }
         catch (e) {
             logger_1.default.err('$list6M() error' + (e instanceof Error ? e.message : e));
-            return [];
+            throw e;
         }
     }
     async $list1Y() {
@@ -361,7 +361,7 @@ class StatisticsApi {
         }
         catch (e) {
             logger_1.default.err('$list1Y() error' + (e instanceof Error ? e.message : e));
-            return [];
+            throw e;
         }
     }
     async $list2Y() {
@@ -372,7 +372,7 @@ class StatisticsApi {
         }
         catch (e) {
             logger_1.default.err('$list2Y() error' + (e instanceof Error ? e.message : e));
-            return [];
+            throw e;
         }
     }
     async $list3Y() {
@@ -383,7 +383,7 @@ class StatisticsApi {
         }
         catch (e) {
             logger_1.default.err('$list3Y() error' + (e instanceof Error ? e.message : e));
-            return [];
+            throw e;
         }
     }
     async $list4Y() {
@@ -394,7 +394,7 @@ class StatisticsApi {
         }
         catch (e) {
             logger_1.default.err('$list4Y() error' + (e instanceof Error ? e.message : e));
-            return [];
+            throw e;
         }
     }
     async $listAll() {
@@ -405,7 +405,7 @@ class StatisticsApi {
         }
         catch (e) {
             logger_1.default.err('$listAll() error' + (e instanceof Error ? e.message : e));
-            return [];
+            throw e;
         }
     }
     mapStatisticToOptimizedStatistic(statistic) {

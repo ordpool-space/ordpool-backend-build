@@ -164,41 +164,6 @@ class HashratesRepository {
         }
     }
     /**
-     * Get latest run timestamp
-     */
-    async $getLatestRun(key) {
-        const query = `SELECT number FROM state WHERE name = ?`;
-        try {
-            const [rows] = await database_1.default.query(query, [key]);
-            if (rows.length === 0) {
-                return 0;
-            }
-            return rows[0]['number'];
-        }
-        catch (e) {
-            logger_1.default.err(`Cannot retrieve last indexing run for ${key}. Reason: ` + (e instanceof Error ? e.message : e), logger_1.default.tags.mining);
-            throw e;
-        }
-    }
-    /**
-     * Delete most recent data points for re-indexing
-     */
-    async $deleteLastEntries() {
-        logger_1.default.info(`Delete latest hashrates data points from the database`, logger_1.default.tags.mining);
-        try {
-            const [rows] = await database_1.default.query(`SELECT MAX(hashrate_timestamp) as timestamp FROM hashrates GROUP BY type`);
-            for (const row of rows) {
-                await database_1.default.query(`DELETE FROM hashrates WHERE hashrate_timestamp = ?`, [row.timestamp]);
-            }
-            // Re-run the hashrate indexing to fill up missing data
-            mining_1.default.lastHashrateIndexingDate = null;
-            mining_1.default.lastWeeklyHashrateIndexingDate = null;
-        }
-        catch (e) {
-            logger_1.default.err('Cannot delete latest hashrates data points. Reason: ' + (e instanceof Error ? e.message : e), logger_1.default.tags.mining);
-        }
-    }
-    /**
      * Delete hashrates from the database from timestamp
      */
     async $deleteHashratesFromTimestamp(timestamp) {
@@ -208,6 +173,7 @@ class HashratesRepository {
             // Re-run the hashrate indexing to fill up missing data
             mining_1.default.lastHashrateIndexingDate = null;
             mining_1.default.lastWeeklyHashrateIndexingDate = null;
+            void mining_1.default.invalidatePoolsHistoricalHashrateCache();
         }
         catch (e) {
             logger_1.default.err('Cannot delete latest hashrates data points. Reason: ' + (e instanceof Error ? e.message : e), logger_1.default.tags.mining);

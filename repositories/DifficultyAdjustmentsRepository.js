@@ -104,15 +104,5 @@ class DifficultyAdjustmentsRepository {
             throw e;
         }
     }
-    async $deleteLastAdjustment() {
-        try {
-            logger_1.default.info(`Delete last difficulty adjustment from the database`, logger_1.default.tags.mining);
-            await database_1.default.query(`DELETE FROM difficulty_adjustments ORDER BY time LIMIT 1`);
-        }
-        catch (e) {
-            logger_1.default.err(`Cannot delete last difficulty adjustment from the database. Reason: ${e instanceof Error ? e.message : e}`, logger_1.default.tags.mining);
-            throw e;
-        }
-    }
 }
 exports.default = new DifficultyAdjustmentsRepository();

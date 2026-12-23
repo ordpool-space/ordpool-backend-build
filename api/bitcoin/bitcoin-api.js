@@ -7,6 +7,7 @@ const blocks_1 = __importDefault(require("../blocks"));
 const mempool_1 = __importDefault(require("../mempool"));
 const transaction_utils_1 = __importDefault(require("../transaction-utils"));
 const common_1 = require("../common");
+const indexer_1 = __importDefault(require("../../indexer"));
 class BitcoinApi {
     rawMempoolCache = null;
     bitcoindClient;
@@ -98,7 +99,7 @@ class BitcoinApi {
     }
     /** @asyncUnsafe */
     async $getTxsForBlock(hash, fallbackToCore = false) {
-        const verboseBlock = await this.bitcoindClient.getBlock(hash, 2);
+        const verboseBlock = await this.bitcoindClient.getBlock(hash, common_1.Common.isLiquid() ? 2 : 3);
         const transactions = [];
         for (const tx of verboseBlock.tx) {
             const converted = await this.$convertTransaction(tx, true, false, verboseBlock.confirmations === -1);
@@ -199,9 +200,38 @@ class BitcoinApi {
         };
     }
     /** @asyncUnsafe */
-    async $getOutspends(txId) {
-        const outSpends = [];
+    async $getOutspends(txId, maxOutputs = Infinity) {
         const tx = await this.$getRawTransaction(txId, true, false);
+        if (tx.vout.length > maxOutputs) {
+            throw new Error('Too many outputs requested');
+        }
+        if (indexer_1.default.isCoreIndexReady('txospenderindex')) {
+            const outputs = tx.vout.map((_, vout) => ({ txid: txId, vout }));
+            if (!outputs.length) {
+                return [];
+            }
+            try {
+                const spendingPrevouts = await this.bitcoindClient.getTxSpendingPrevout(outputs, { mempool_only: false });
+                return spendingPrevouts.map((spendingPrevout) => {
+                    if (!spendingPrevout.spendingtxid) {
+                        return { spent: false };
+                    }
+                    return {
+                        spent: true,
+                        txid: spendingPrevout.spendingtxid,
+                        status: spendingPrevout.blockhash ? { confirmed: true, block_hash: spendingPrevout.blockhash } : { confirmed: false },
+                    };
+                });
+            }
+            catch (e) {
+                const rpcError = e;
+                // If txospenderindex is not available, fall back to gettxout for each output
+                if (rpcError.code !== -1 || !rpcError.message?.includes('txospenderindex is unavailable')) {
+                    throw e;
+                }
+            }
+        }
+        const outSpends = [];
         for (let i = 0; i < tx.vout.length; i++) {
             if (tx.status && tx.status.block_height === 0) {
                 outSpends.push({
@@ -218,10 +248,12 @@ class BitcoinApi {
         return outSpends;
     }
     /** @asyncUnsafe */
-    async $getBatchedOutspends(txId) {
+    async $getBatchedOutspends(txId, maxOutputs = Infinity) {
         const outspends = [];
+        let remainingOutputs = maxOutputs;
         for (const tx of txId) {
-            const outspend = await this.$getOutspends(tx);
+            const outspend = await this.$getOutspends(tx, remainingOutputs);
+            remainingOutputs -= outspend.length;
             outspends.push(outspend);
         }
         return outspends;
@@ -241,14 +273,19 @@ class BitcoinApi {
     /** @asyncUnsafe */
     async $getCoinbaseTx(blockhash) {
         const txids = await this.$getTxIdsForBlock(blockhash);
-        return this.$getRawTransaction(txids[0]);
+        try {
+            const transaction = await this.bitcoindClient.getRawTransaction(txids[0], true, blockhash);
+            return await this.$convertTransaction(transaction, false);
+        }
+        catch (e) {
+            if (e instanceof Error && e.message.startsWith('The genesis block coinbase')) {
+                return this.$returnCoinbaseTransaction();
+            }
+            throw e;
+        }
     }
     async $getAddressTransactionSummary(address, limit) {
         throw new Error('Method getAddressTransactionSummary not supported by the Bitcoin RPC API.');
-    }
-    $getEstimatedHashrate(blockHeight) {
-        // 120 is the default block span in Core
-        return this.bitcoindClient.getNetworkHashPs(120, blockHeight);
     }
     /** @asyncUnsafe */
     async $convertTransaction(transaction, addPrevout, lazyPrevouts = false, allowMissingPrevouts = false) {
@@ -263,20 +300,11 @@ class BitcoinApi {
             vout: [],
             status: { confirmed: false },
         };
-        esploraTransaction.vout = transaction.vout.map((vout) => {
-            return {
-                value: Math.round(vout.value * 100000000),
-                scriptpubkey: vout.scriptPubKey.hex,
-                scriptpubkey_address: vout.scriptPubKey && vout.scriptPubKey.address ? vout.scriptPubKey.address
-                    : vout.scriptPubKey.addresses ? vout.scriptPubKey.addresses[0] : '',
-                scriptpubkey_asm: vout.scriptPubKey.asm ? transaction_utils_1.default.convertScriptSigAsm(vout.scriptPubKey.hex) : '',
-                scriptpubkey_type: this.translateScriptPubKeyType(vout.scriptPubKey.type),
-            };
-        });
+        esploraTransaction.vout = transaction.vout.map((vout) => this.convertVout(vout));
         esploraTransaction.vin = transaction.vin.map((vin) => {
             return {
                 is_coinbase: !!vin.coinbase,
-                prevout: null,
+                prevout: vin.prevout ? this.convertVout(vin.prevout) : null,
                 scriptsig: vin.scriptSig && vin.scriptSig.hex || vin.coinbase || '',
                 scriptsig_asm: vin.scriptSig ? transaction_utils_1.default.convertScriptSigAsm(vin.scriptSig.hex) : (vin.coinbase ? transaction_utils_1.default.convertScriptSigAsm(vin.coinbase) : ''),
                 sequence: vin.sequence,
@@ -295,6 +323,9 @@ class BitcoinApi {
                 block_time: transaction.blocktime,
             };
         }
+        if (esploraTransaction.vin[0].is_coinbase) {
+            return esploraTransaction;
+        }
         if (addPrevout) {
             try {
                 esploraTransaction = await this.$calculateFeeFromInputs(esploraTransaction, false, lazyPrevouts);
@@ -309,6 +340,16 @@ class BitcoinApi {
             esploraTransaction = await this.$appendMempoolFeeData(esploraTransaction);
         }
         return esploraTransaction;
+    }
+    convertVout(vout) {
+        return {
+            value: Math.round(vout.value * 100000000),
+            scriptpubkey: vout.scriptPubKey.hex,
+            scriptpubkey_address: vout.scriptPubKey && vout.scriptPubKey.address ? vout.scriptPubKey.address
+                : vout.scriptPubKey.addresses ? vout.scriptPubKey.addresses[0] : '',
+            scriptpubkey_asm: vout.scriptPubKey.asm ? transaction_utils_1.default.convertScriptSigAsm(vout.scriptPubKey.hex) : '',
+            scriptpubkey_type: this.translateScriptPubKeyType(vout.scriptPubKey.type),
+        };
     }
     translateScriptPubKeyType(outputType) {
         const map = {
@@ -395,10 +436,10 @@ class BitcoinApi {
                 transaction.vin[i].lazy = true;
                 continue;
             }
-            const innerTx = await this.$getRawTransaction(transaction.vin[i].txid, false, false);
-            transaction.vin[i].prevout = innerTx.vout[transaction.vin[i].vout];
+            const prevout = transaction.vin[i].prevout ?? (await this.$getRawTransaction(transaction.vin[i].txid, false, false)).vout[transaction.vin[i].vout];
+            transaction.vin[i].prevout = prevout;
             transaction_utils_1.default.addInnerScriptsToVin(transaction.vin[i]);
-            totalIn += innerTx.vout[transaction.vin[i].vout].value;
+            totalIn += prevout.value;
         }
         if (lazyPrevouts && transaction.vin.length > 12) {
             transaction.fee = -1;

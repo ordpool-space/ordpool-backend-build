@@ -25,11 +25,14 @@ class RedisCache {
     redisConfig;
     pauseFlush = false;
     cacheQueue = [];
-    removeQueue = [];
+    removeQueue = new Set();
+    removeQueueFlushInProgress = false;
     rbfCacheQueue = [];
     rbfRemoveQueue = [];
     txFlushLimit = 10000;
     ignoreBlocksCache = false;
+    reconciliationInProgress = false;
+    reconciliationCursor = '0';
     constructor() {
         if (config_1.default.REDIS.ENABLED) {
             this.redisConfig = {
@@ -43,6 +46,7 @@ class RedisCache {
             };
             void this.$ensureConnected();
             setInterval(() => { void this.$ensureConnected(); }, 10000);
+            setInterval(() => { void this.$reconcileMempoolTransactions(); }, 30000);
         }
     }
     /** @asyncSafe */
@@ -98,7 +102,7 @@ class RedisCache {
     }
     async $onConnected() {
         await this.$flushTransactions();
-        await this.$removeTransactions([]);
+        await this.$removeTransactions();
         await this.$flushRbfQueues();
     }
     /** @asyncSafe */
@@ -139,6 +143,7 @@ class RedisCache {
         if (!config_1.default.REDIS.ENABLED) {
             return;
         }
+        this.removeQueue.delete(tx.txid);
         this.cacheQueue.push(tx);
         if (this.cacheQueue.length >= this.txFlushLimit) {
             if (!this.pauseFlush) {
@@ -184,34 +189,84 @@ class RedisCache {
             this.pauseFlush = true;
         }
     }
-    /** @asyncSafe */
-    async $removeTransactions(transactions) {
+    queueTransactionsForRemoval(transactions) {
         if (!config_1.default.REDIS.ENABLED) {
             return;
         }
-        const toRemove = this.removeQueue.concat(transactions);
-        this.removeQueue = [];
-        let failed = [];
-        let numRemoved = 0;
-        if (this.connected) {
+        for (const txid of transactions) {
+            this.removeQueue.add(txid);
+        }
+    }
+    /** @asyncSafe */
+    async $removeTransactions(transactions = []) {
+        if (!config_1.default.REDIS.ENABLED) {
+            return;
+        }
+        for (const txid of transactions) {
+            this.removeQueue.add(txid);
+        }
+        await this.$flushQueuedMempoolTxRemovals();
+    }
+    // incrementally reconcile the redis cache with the in-memory mempool
+    // by scanning for cached txs no longer in the mempool and marking for deletion
+    // each invocation scans 1000 keys, cursor loops back to the start after completing a full scan
+    /** @asyncSafe */
+    async $reconcileMempoolTransactions() {
+        if (!config_1.default.REDIS.ENABLED || !this.connected || this.reconciliationInProgress || !mempool_1.default.isInSync()) {
+            return;
+        }
+        this.reconciliationInProgress = true;
+        try {
+            const result = await this.client.scan(this.reconciliationCursor, {
+                MATCH: 'mempool:tx:*',
+                COUNT: 1000
+            });
+            const mempool = mempool_1.default.getMempool();
+            let staleCount = 0;
+            this.reconciliationCursor = result.cursor.toString();
+            for (const key of result.keys) {
+                const txid = key.slice('mempool:tx:'.length);
+                if (!mempool[txid]) {
+                    this.removeQueue.add(txid);
+                    staleCount++;
+                }
+            }
+            if (staleCount) {
+                logger_1.default.debug(`Removing ${staleCount} stale transactions from the redis cache`);
+                void this.$removeTransactions();
+            }
+        }
+        catch (e) {
+            logger_1.default.warn(`Failed to reconcile Redis mempool cache: ${e instanceof Error ? e.message : e}`);
+        }
+        finally {
+            this.reconciliationInProgress = false;
+        }
+    }
+    /** @asyncSafe */
+    async $flushQueuedMempoolTxRemovals() {
+        if (!this.connected || !this.removeQueue.size || this.removeQueueFlushInProgress) {
+            return;
+        }
+        this.removeQueueFlushInProgress = true;
+        const toRemove = Array.from(this.removeQueue);
+        this.removeQueue.clear();
+        try {
             const sliceLength = config_1.default.REDIS.BATCH_QUERY_BASE_SIZE;
             for (let i = 0; i < Math.ceil(toRemove.length / sliceLength); i++) {
                 const slice = toRemove.slice(i * sliceLength, (i + 1) * sliceLength);
                 try {
                     await this.client.unlink(slice.map(txid => `mempool:tx:${txid}`));
-                    numRemoved += sliceLength;
                     logger_1.default.debug(`Deleted ${slice.length} transactions from the Redis cache`);
                 }
                 catch (e) {
                     logger_1.default.warn(`Failed to remove ${slice.length} transactions from Redis cache: ${e instanceof Error ? e.message : e}`);
-                    failed = failed.concat(slice);
+                    this.queueTransactionsForRemoval(slice);
                 }
             }
-            // concat instead of replace, in case more txs have been added in the meantime
-            this.removeQueue = this.removeQueue.concat(failed);
         }
-        else {
-            this.removeQueue = this.removeQueue.concat(toRemove);
+        finally {
+            this.removeQueueFlushInProgress = false;
         }
     }
     /** @asyncSafe */
@@ -311,7 +366,7 @@ class RedisCache {
         }
     }
     /** @asyncSafe */
-    async $getMempool() {
+    async $getMempool(validTxids) {
         if (!config_1.default.REDIS.ENABLED) {
             return {};
         }
@@ -322,7 +377,9 @@ class RedisCache {
         const start = Date.now();
         const mempool = {};
         try {
-            const mempoolList = await this.scanKeys('mempool:tx:*');
+            const mempoolList = validTxids?.size
+                ? await this.loadKeys('mempool:tx:*', Array.from(validTxids))
+                : await this.scanKeys('mempool:tx:*');
             for (const tx of mempoolList) {
                 mempool[tx.key] = tx.value;
             }
@@ -353,13 +410,13 @@ class RedisCache {
         }
     }
     /** @asyncUnsafe */
-    async $loadCache() {
+    async $loadCache(validTxids) {
         if (!config_1.default.REDIS.ENABLED) {
             return;
         }
         logger_1.default.info('Restoring mempool and blocks data from Redis cache');
         // Load mempool
-        const loadedMempool = await this.$getMempool();
+        const loadedMempool = await this.$getMempool(validTxids);
         this.inflateLoadedTxs(loadedMempool);
         // Load rbf data
         const rbfTxs = await this.$getRbfEntries('tx');
@@ -427,6 +484,28 @@ class RedisCache {
         }
         if (keys.length) {
             await processValues(keys);
+        }
+        return result;
+    }
+    /** @asyncUnsafe */
+    async loadKeys(pattern, keys) {
+        const prefix = pattern.slice(0, -1);
+        const result = [];
+        let count = 0;
+        /** @asyncUnsafe */
+        const processValues = async (slice) => {
+            const values = await this.client.MGET(slice.map(key => `${prefix}${key}`));
+            for (let i = 0; i < values.length; i++) {
+                if (values[i]) {
+                    result.push({ key: slice[i], value: JSON.parse(values[i]) });
+                    count++;
+                }
+            }
+            logger_1.default.info(`loaded ${count} entries from Redis cache`);
+        };
+        for (let i = 0; i < Math.ceil(keys.length / 10000); i++) {
+            const slice = keys.slice(i * 10000, (i + 1) * 10000);
+            await processValues(slice);
         }
         return result;
     }
