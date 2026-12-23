@@ -249,6 +249,19 @@ class Blocks {
             transactions: await common_1.Common.classifyTransactions(transactions, height),
         };
     }
+    /**
+     * HACK -- Ordpool: summary of a block we have no CPFP data for, from its
+     * Esplora transactions. The stored `rate` is the package rate, the same as in
+     * `$classifyBlocks`: a CPFP parent and its child share one rate. The block
+     * graph and the fee statistics read this field.
+     *
+     * @asyncUnsafe
+     */
+    async $summarizeBlockWithPackageRates(hash, height, fallbackToCore) {
+        const txs = (await bitcoin_api_factory_1.default.$getTxsForBlock(hash, fallbackToCore)).map(tx => transaction_utils_1.default.extendMempoolTransaction(tx));
+        const cpfpSummary = (0, block_processor_1.saveCpfpDataToCpfpSummary)(txs, (0, cpfp_1.calculateGoodBlockCpfp)(height, txs, []));
+        return this.summarizeBlockTransactions(hash, height, cpfpSummary.transactions);
+    }
     convertLiquidFees(block) {
         block.tx.forEach(tx => {
             if (!isFinite(Number(tx.fee))) {
@@ -1732,9 +1745,12 @@ class Blocks {
             summaryVersion = cpfpSummary.version;
         }
         else {
-            const txs = (await bitcoin_api_factory_1.default.$getTxsForBlock(hash, true)).map(tx => transaction_utils_1.default.extendTransaction(tx));
-            // HACK -- Ordpool: async + v3
-            summary = await this.summarizeBlockTransactions(hash, height, txs);
+            // HACK -- Ordpool: package rates + v3
+            /*
+            const txs = (await bitcoinApi.$getTxsForBlock(hash, true)).map(tx => transactionUtils.extendTransaction(tx));
+            summary = this.summarizeBlockTransactions(hash, height, txs);
+            */
+            summary = await this.$summarizeBlockWithPackageRates(hash, height, true);
             summaryVersion = ORDPOOL_BLOCK_SUMMARY_VERSION;
         }
         // Index the response if needed
@@ -1848,9 +1864,12 @@ class Blocks {
                     let summary;
                     let summaryVersion = 0;
                     if (config_1.default.MEMPOOL.BACKEND === 'esplora') {
-                        const txs = (await bitcoin_api_factory_1.default.$getTxsForBlock(cleanBlock.hash, cleanBlock.stale)).map(tx => transaction_utils_1.default.extendTransaction(tx));
-                        // HACK -- Ordpool: async + v3
-                        summary = await this.summarizeBlockTransactions(cleanBlock.hash, cleanBlock.height, txs);
+                        // HACK -- Ordpool: package rates + v3
+                        /*
+                        const txs = (await bitcoinApi.$getTxsForBlock(cleanBlock.hash, cleanBlock.stale)).map(tx => transactionUtils.extendTransaction(tx));
+                        summary = this.summarizeBlockTransactions(cleanBlock.hash, cleanBlock.height, txs);
+                        */
+                        summary = await this.$summarizeBlockWithPackageRates(cleanBlock.hash, cleanBlock.height, block.stale);
                         summaryVersion = ORDPOOL_BLOCK_SUMMARY_VERSION;
                     }
                     else {

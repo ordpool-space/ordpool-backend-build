@@ -38,7 +38,8 @@ const bitcoin_client_1 = __importDefault(require("../api/bitcoin/bitcoin-client"
 const config_1 = __importDefault(require("../config"));
 const chain_tips_1 = __importDefault(require("../api/chain-tips"));
 const blocks_1 = __importDefault(require("../api/blocks"));
-const transaction_utils_1 = __importDefault(require("../api/transaction-utils"));
+// HACK -- Ordpool: its only use is in $summarizeBlockWithPackageRates
+// import transactionUtils from '../api/transaction-utils';
 const bitcoin_script_1 = require("../utils/bitcoin-script");
 const pools_updater_1 = __importDefault(require("../tasks/pools-updater"));
 const OrdpoolBlocksRepository_1 = __importStar(require("../repositories/OrdpoolBlocksRepository"));
@@ -1294,9 +1295,12 @@ class BlocksRepository {
                 let summary;
                 let summaryVersion = 0;
                 if (config_1.default.MEMPOOL.BACKEND === 'esplora') {
-                    const txs = (await bitcoin_api_factory_1.default.$getTxsForBlock(dbBlk.id, dbBlk.stale)).map(tx => transaction_utils_1.default.extendTransaction(tx));
-                    // HACK -- Ordpool: async
-                    summary = await blocks_1.default.summarizeBlockTransactions(dbBlk.id, dbBlk.height, txs);
+                    // HACK -- Ordpool: package rates
+                    /*
+                    const txs = (await bitcoinApi.$getTxsForBlock(dbBlk.id, dbBlk.stale)).map(tx => transactionUtils.extendTransaction(tx));
+                    summary = blocks.summarizeBlockTransactions(dbBlk.id, dbBlk.height, txs);
+                    */
+                    summary = await blocks_1.default.$summarizeBlockWithPackageRates(dbBlk.id, dbBlk.height, dbBlk.stale);
                     summaryVersion = 1;
                 }
                 else {
