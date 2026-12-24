@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.lookupTrackedTx = exports.currentEsploraClient = exports.esploraClientContext = exports.sendBusy = exports.esploraVisitorSlot = exports.withEsploraSlot = exports.EsploraBusyError = exports.sharedEsploraLimiter = exports.startLimiterStatsLog = exports.EsploraProxyLimiter = exports.clientKey = exports.esploraRouteClass = exports.MAX_OUTSPENDS_TXIDS = exports.MAX_SUMMARY_LIMIT = exports.MAX_HISTORY_LIMIT = exports.esploraProxyLimitsFromConfig = exports.ESPLORA_ROUTE_CLASSES = void 0;
+exports.lookupTrackedTx = exports.currentEsploraClient = exports.esploraClientContext = exports.sendBusy = exports.esploraVisitorSlot = exports.withEsploraSlot = exports.EsploraBusyError = exports.sharedEsploraLimiter = exports.startLimiterStatsLog = exports.EsploraProxyLimiter = exports.clientKey = exports.esploraRouteClass = exports.MAX_OUTSPENDS_TXIDS = exports.MAX_SUMMARY_LIMIT = exports.MAX_HISTORY_LIMIT = exports.QUEUE_SHARE_PER_CLIENT = exports.esploraProxyLimitsFromConfig = exports.ESPLORA_ROUTE_CLASSES = void 0;
 const async_hooks_1 = require("async_hooks");
 const net_1 = require("net");
 const config_1 = __importDefault(require("../../config"));
@@ -26,6 +26,8 @@ function esploraProxyLimitsFromConfig() {
     };
 }
 exports.esploraProxyLimitsFromConfig = esploraProxyLimitsFromConfig;
+/** One client's requests may fill at most this part of a class' queue; the rest stays free for everyone else. */
+exports.QUEUE_SHARE_PER_CLIENT = 1 / 4;
 /** Largest `limit` the proxy passes on: 100 on /txs and /txs/chain (the paging UI's largest page); 5000 on /txs/summary, rbitcoin's HISTORY_SUMMARY_MAX_LIMIT and electrs' summary length, so the balance chart covers the same history on either upstream. */
 exports.MAX_HISTORY_LIMIT = 100;
 exports.MAX_SUMMARY_LIMIT = 5000;
@@ -98,18 +100,20 @@ class ClassState {
     canRun(client) {
         return this.active < this.limits.concurrency && (this.byClient.get(client) ?? 0) < this.limits.perClient;
     }
+    canWait(client) {
+        if (this.queue.length >= this.limits.maxQueue) {
+            return false;
+        }
+        const share = Math.ceil(this.limits.maxQueue * exports.QUEUE_SHARE_PER_CLIENT);
+        return this.queue.filter((w) => w.client === client).length < share;
+    }
 }
 /** Counts in-flight upstream requests per class and client, and queues the rest. */
 class EsploraProxyLimiter {
     state;
     gated = 0;
     constructor(limits) {
-        this.state = {
-            address: new ClassState(limits.address),
-            tx: new ClassState(limits.tx),
-            block: new ClassState(limits.block),
-            broadcast: new ClassState(limits.broadcast),
-        };
+        this.state = Object.fromEntries(Object.keys(limits).map((cls) => [cls, new ClassState(limits[cls])]));
     }
     acquire(cls, client) {
         const s = this.state[cls];
@@ -124,7 +128,7 @@ class EsploraProxyLimiter {
                 resolve(release);
                 return;
             }
-            if (s.queue.length >= s.limits.maxQueue) {
+            if (!s.canWait(client)) {
                 s.stats.rejectedQueueFull++;
                 resolve(null);
                 return;
@@ -204,7 +208,7 @@ class EsploraProxyLimiter {
     noteGated() { this.gated++; }
     /** One line per period: per class in flight, waiting, granted, refused and wait times, and the requests refused as not ready, since the last line. Resets the period counters. */
     statsLine() {
-        const parts = exports.ESPLORA_ROUTE_CLASSES.map((cls) => {
+        const parts = Object.keys(this.state).map((cls) => {
             const s = this.state[cls];
             const st = s.stats;
             const avg = st.granted ? Math.round(st.waitSumMs / st.granted) : 0;

@@ -22,14 +22,11 @@ var __importStar = (this && this.__importStar) || function (mod) {
     __setModuleDefault(result, mod);
     return result;
 };
-var __importDefault = (this && this.__importDefault) || function (mod) {
-    return (mod && mod.__esModule) ? mod : { "default": mod };
-};
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.createRecursionProxyMiddleware = exports.visitorIpToForward = exports.isLoopbackAddress = exports.isRecursionPath = exports.DEFAULT_ORD_RECURSION_URL = void 0;
 const http = __importStar(require("http"));
 const net_1 = require("net");
-const logger_1 = __importDefault(require("./logger"));
+const stream_from_upstream_1 = require("./api/_ordpool/stream-from-upstream");
 // HACK --- Ordpool: answer the recursion endpoints from our ord instance.
 //
 // A recursive inscription previewed at api.ordpool.space/preview/<id> calls
@@ -89,7 +86,7 @@ function visitorIpToForward(remoteAddress, header) {
 exports.visitorIpToForward = visitorIpToForward;
 /** The response headers relayed from the ord instance. */
 const RELAYED_HEADERS = ['content-type', 'cache-control'];
-function createRecursionProxyMiddleware(ordBaseUrl = exports.DEFAULT_ORD_RECURSION_URL) {
+function createRecursionProxyMiddleware(ordBaseUrl = exports.DEFAULT_ORD_RECURSION_URL, streaming = new stream_from_upstream_1.StreamingProxy()) {
     const ord = new URL(ordBaseUrl);
     return (req, res, next) => {
         if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -116,35 +113,27 @@ function createRecursionProxyMiddleware(ordBaseUrl = exports.DEFAULT_ORD_RECURSI
         if (visitorIp !== null) {
             headers['cf-connecting-ip'] = visitorIp;
         }
-        const proxyReq = http.request({
-            host: ord.hostname,
-            port: Number(ord.port || 80),
-            path: target.pathname + target.search,
-            method: req.method,
-            headers,
-        }, (ordRes) => {
-            const headers = { 'access-control-allow-origin': '*' };
-            for (const name of RELAYED_HEADERS) {
-                const value = ordRes.headers[name];
-                if (value !== undefined) {
-                    headers[name] = value;
+        streaming.stream('recursion', req, res, {
+            label: 'recursion upstream',
+            ownHeaders: { 'Access-Control-Allow-Origin': '*' },
+            open: () => http.request({
+                host: ord.hostname,
+                port: Number(ord.port || 80),
+                path: target.pathname + target.search,
+                method: req.method,
+                headers,
+            }),
+            responseHeaders: (ordRes) => {
+                const relayed = { 'access-control-allow-origin': '*' };
+                for (const name of RELAYED_HEADERS) {
+                    const value = ordRes.headers[name];
+                    if (value !== undefined) {
+                        relayed[name] = value;
+                    }
                 }
-            }
-            res.writeHead(ordRes.statusCode || 502, headers);
-            ordRes.on('error', (err) => {
-                logger_1.default.warn(`recursion proxy stream error for ${req.method} ${target.pathname}: ${err.message}`);
-                res.destroy(err);
-            });
-            ordRes.pipe(res);
+                return relayed;
+            },
         });
-        proxyReq.on('error', (err) => {
-            logger_1.default.warn(`recursion proxy error for ${req.method} ${target.pathname}: ${err.message}`);
-            if (!res.headersSent) {
-                res.setHeader('Access-Control-Allow-Origin', '*');
-                res.status(502).send('recursion upstream error');
-            }
-        });
-        proxyReq.end();
     };
 }
 exports.createRecursionProxyMiddleware = createRecursionProxyMiddleware;

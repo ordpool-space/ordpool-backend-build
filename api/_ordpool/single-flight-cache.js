@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.SingleFlightCache = void 0;
+exports.SingleFlightCache = exports.DEFAULT_MAX_ENTRIES = void 0;
 const logger_1 = __importDefault(require("../../logger"));
 // HACK -- Ordpool: generic single-flight + TTL + stale-while-revalidate cache.
 //
@@ -23,14 +23,20 @@ const logger_1 = __importDefault(require("../../logger"));
 //     while ONE background refresh runs; only a true cold start (nothing cached
 //     yet) awaits the computation. A failed refresh is logged and the stale
 //     value keeps serving, so a transient error is never cached.
+//   - bounded: at most `maxEntries` values are kept; the one unused for longest
+//     goes first.
+/** Enough for a cache whose keys are a fixed handful (an interval, a route). */
+exports.DEFAULT_MAX_ENTRIES = 200;
 class SingleFlightCache {
     ttlMs;
     label;
+    maxEntries;
     cache = new Map();
     inflight = new Map();
-    constructor(ttlMs, label = 'cache') {
+    constructor(ttlMs, label = 'cache', maxEntries = exports.DEFAULT_MAX_ENTRIES) {
         this.ttlMs = ttlMs;
         this.label = label;
+        this.maxEntries = maxEntries;
     }
     /**
      * Return the cached value for `key`, or compute it. Fresh → served as-is;
@@ -40,6 +46,11 @@ class SingleFlightCache {
      */
     get(key, compute) {
         const cached = this.cache.get(key);
+        if (cached) {
+            // A Map keeps insertion order: the entry just used moves to the end.
+            this.cache.delete(key);
+            this.cache.set(key, cached);
+        }
         if (cached && (Date.now() - cached.at) < this.ttlMs) {
             return Promise.resolve(cached.data);
         }
@@ -48,7 +59,7 @@ class SingleFlightCache {
     }
     startRefresh(key, compute) {
         const promise = compute()
-            .then((data) => { this.cache.set(key, { at: Date.now(), data }); return data; })
+            .then((data) => { this.store(key, data); return data; })
             .finally(() => { this.inflight.delete(key); });
         this.inflight.set(key, promise);
         // Stale-while-revalidate callers don't await this promise, so a rejection
@@ -60,6 +71,18 @@ class SingleFlightCache {
         });
         return promise;
     }
+    store(key, data) {
+        this.cache.delete(key);
+        this.cache.set(key, { at: Date.now(), data });
+        for (const oldest of this.cache.keys()) {
+            if (this.cache.size <= this.maxEntries) {
+                break;
+            }
+            this.cache.delete(oldest);
+        }
+    }
+    /** Values kept now. */
+    get size() { return this.cache.size; }
     /** Drop all cached + in-flight state (used by tests). */
     clear() {
         this.cache.clear();

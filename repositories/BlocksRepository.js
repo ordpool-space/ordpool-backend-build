@@ -26,6 +26,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.FEES_TIMESPAN_MAX_STATEMENT_S = void 0;
 const bitcoin_api_factory_1 = __importDefault(require("../api/bitcoin/bitcoin-api-factory"));
 const database_1 = __importDefault(require("../database"));
 const logger_1 = __importDefault(require("../logger"));
@@ -100,6 +101,8 @@ function auditFields() {
 function auditJoin() {
     return config_1.default.MEMPOOL.AUDIT ? 'LEFT JOIN blocks_audits ON blocks_audits.hash = blocks.hash' : '';
 }
+// HACK -- Ordpool: longest run of the fees statement for a free window, in seconds.
+exports.FEES_TIMESPAN_MAX_STATEMENT_S = 15;
 class BlocksRepository {
     static version = 1;
     /**
@@ -837,6 +840,12 @@ class BlocksRepository {
                 query += ` AND blockTimestamp BETWEEN FROM_UNIXTIME(${timespan.from}) AND FROM_UNIXTIME(${timespan.to})`;
             }
             query += ` GROUP BY UNIX_TIMESTAMP(blockTimestamp) DIV ${div}`;
+            // HACK -- Ordpool: the visitor picks this window, so the database ends the
+            // statement itself after FEES_TIMESPAN_MAX_STATEMENT_S. A timeout in this
+            // process would leave it running there.
+            if (timespan) {
+                query = `SET STATEMENT max_statement_time=${exports.FEES_TIMESPAN_MAX_STATEMENT_S} FOR ${query}`;
+            }
             const [rows] = await database_1.default.query(query);
             return rows;
         }

@@ -330,7 +330,11 @@ exports.broadcastLogObserver = broadcastLogObserver;
 // keys a per-client join cache on it (`JoinClient`,
 // `crates/rbitcoin-esplora/src/server.rs`). A visitor who sets it could fill
 // that cache with random ids, so the proxy never forwards it.
-const DROPPED_CLIENT_HEADERS = ['x-rbitcoin-client'];
+//
+// The others are hop-by-hop headers: they describe the connection between the
+// visitor and this process and end here. `transfer-encoding` and
+// `content-length` describe the forwarded body and stay.
+const DROPPED_CLIENT_HEADERS = ['x-rbitcoin-client', 'trailer', 'te', 'expect', 'keep-alive', 'proxy-connection', 'upgrade'];
 /** The visitor's request headers as sent on to Esplora. */
 function upstreamHeaders(reqHeaders, host, identityEncoding) {
     const headers = { ...reqHeaders, host };
@@ -512,8 +516,30 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                 return;
             }
             release = granted;
-            forward();
+            guarded(forward);
         });
+        // Node throws synchronously for a message it cannot build. That ends this
+        // one exchange with a 502 and nothing else.
+        let unsendable = false;
+        const guarded = (step) => {
+            try {
+                step();
+            }
+            catch (e) {
+                unsendable = true;
+                logger_1.default.warn(`electrs proxy cannot forward ${req.method} ${req.url}: ${e instanceof Error ? e.message : e}`);
+                for (const r of upstreamReqs) {
+                    r.destroy();
+                }
+                req.resume();
+                if (!res.headersSent) {
+                    res.status(502).send('electrs proxy error');
+                }
+                else {
+                    res.destroy();
+                }
+            }
+        };
         const forward = () => {
             const injectOtsCommit = req.method === 'GET' && TX_DETAIL_PATH.test(req.path);
             const broadcastEndpoint = broadcastEndpointOf(req.method, req.path);
@@ -555,7 +581,7 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                         if (res.writableEnded || res.destroyed) {
                             return;
                         }
-                        watch(http.request({
+                        guarded(() => watch(http.request({
                             ...fallbackUpstream,
                             path: publicQuery(req.url),
                             method: 'GET',
@@ -564,14 +590,14 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                             res.writeHead(fallbackRes.statusCode || 502, fallbackRes.headers);
                             fallbackRes.pipe(res);
                         })).on('error', (err) => {
-                            if (timedOut || res.destroyed) {
+                            if (timedOut || unsendable || res.destroyed) {
                                 return;
                             }
                             logger_1.default.warn(`electrs fallback error for ${req.method} ${req.url}: ${err.message}`);
                             if (!res.headersSent) {
                                 res.status(502).send('electrs proxy error');
                             }
-                        }).end();
+                        }).end());
                     });
                     return;
                 }
@@ -649,7 +675,7 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
             let bodyTooLarge = false;
             proxyReq.on('error', (err) => {
                 // A timeout has answered 503 already; a client that went away gets nothing.
-                if (bodyTooLarge || timedOut || res.destroyed) {
+                if (bodyTooLarge || timedOut || unsendable || res.destroyed) {
                     return;
                 }
                 // HACK -- Ordpool: no server on rbitcoin's socket (a restart) closes the
@@ -669,7 +695,7 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
             // Counted while streaming, because a chunked body declares no length.
             let received = 0;
             req.on('data', (chunk) => {
-                if (bodyTooLarge) {
+                if (bodyTooLarge || unsendable) {
                     return;
                 }
                 received += chunk.length;
@@ -683,14 +709,16 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                     return;
                 }
                 rearmUpstreamDeadline.get(proxyReq)?.();
-                if (!proxyReq.write(chunk)) {
-                    req.pause();
-                    proxyReq.once('drain', () => req.resume());
-                }
+                guarded(() => {
+                    if (!proxyReq.write(chunk)) {
+                        req.pause();
+                        proxyReq.once('drain', () => req.resume());
+                    }
+                });
             });
             req.on('end', () => {
-                if (!bodyTooLarge) {
-                    proxyReq.end();
+                if (!bodyTooLarge && !unsendable) {
+                    guarded(() => proxyReq.end());
                 }
             });
         };
