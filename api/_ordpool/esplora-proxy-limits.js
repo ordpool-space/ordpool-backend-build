@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.lookupTrackedTx = exports.currentEsploraClient = exports.esploraClientContext = exports.sendBusy = exports.esploraVisitorSlot = exports.withEsploraSlot = exports.EsploraBusyError = exports.sharedEsploraLimiter = exports.startLimiterStatsLog = exports.EsploraProxyLimiter = exports.clientKey = exports.esploraRouteClass = exports.MAX_OUTSPENDS_TXIDS = exports.MAX_SUMMARY_LIMIT = exports.MAX_HISTORY_LIMIT = exports.QUEUE_SHARE_PER_CLIENT = exports.esploraProxyLimitsFromConfig = exports.ESPLORA_ROUTE_CLASSES = void 0;
+exports.lookupTrackedTx = exports.visitorIsGone = exports.currentEsploraClient = exports.esploraClientContext = exports.sendBusy = exports.coreVisitorSlot = exports.esploraVisitorSlot = exports.withEsploraSlot = exports.EsploraBusyError = exports.sharedEsploraLimiter = exports.startLimiterStatsLog = exports.EsploraProxyLimiter = exports.clientKey = exports.esploraRouteClass = exports.MAX_OUTSPENDS_TXIDS = exports.MAX_SUMMARY_LIMIT = exports.MAX_HISTORY_LIMIT = exports.QUEUE_SHARE_PER_CLIENT = exports.esploraProxyLimitsFromConfig = exports.ESPLORA_ROUTE_CLASSES = void 0;
 const async_hooks_1 = require("async_hooks");
 const net_1 = require("net");
 const config_1 = __importDefault(require("../../config"));
@@ -254,7 +254,7 @@ exports.sharedEsploraLimiter = sharedEsploraLimiter;
 class EsploraBusyError extends Error {
     cls;
     constructor(cls) {
-        super(`esplora ${cls} slots busy`);
+        super(`${cls} slots busy`);
         this.cls = cls;
         this.name = 'EsploraBusyError';
     }
@@ -281,9 +281,21 @@ exports.withEsploraSlot = withEsploraSlot;
  * client leaves while waiting leaves the queue.
  */
 function esploraVisitorSlot(cls, limiter, retryAfterS) {
+    return visitorSlot(cls, true, limiter, retryAfterS);
+}
+exports.esploraVisitorSlot = esploraVisitorSlot;
+/**
+ * The same for a route whose handler asks bitcoind only: it shares the slots of
+ * the class, and it is served while Esplora is not ready.
+ */
+function coreVisitorSlot(cls, limiter) {
+    return visitorSlot(cls, false, limiter);
+}
+exports.coreVisitorSlot = coreVisitorSlot;
+function visitorSlot(cls, asksEsplora, limiter, retryAfterS) {
     return (req, res, next) => {
         const l = limiter ?? sharedEsploraLimiter();
-        if (!(0, rbitcoin_readiness_1.esploraIsReady)()) {
+        if (asksEsplora && !(0, rbitcoin_readiness_1.esploraIsReady)()) {
             l.noteGated();
             (0, rbitcoin_readiness_1.sendNotReady)(res);
             return;
@@ -312,28 +324,32 @@ function esploraVisitorSlot(cls, limiter, retryAfterS) {
         });
     };
 }
-exports.esploraVisitorSlot = esploraVisitorSlot;
 /** The 503 of a request that got no Esplora slot in time. */
 function sendBusy(res, retryAfterS = esploraProxyLimitsFromConfig().retryAfterS) {
     res.setHeader('Retry-After', String(retryAfterS));
     res.status(503).type('text/plain').send('busy, retry shortly');
 }
 exports.sendBusy = sendBusy;
-const visitorClient = new async_hooks_1.AsyncLocalStorage();
+const visitor = new async_hooks_1.AsyncLocalStorage();
 /**
  * Express middleware that records the visitor for the rest of the request, so
  * a helper deep below (`ordpool-tx-fetch.helper.ts`) can take a slot only when
  * it really calls Esplora (a transaction outside the mempool).
  */
-function esploraClientContext(req, _res, next) {
-    visitorClient.run(clientKey(req.headers['cf-connecting-ip'], req.socket?.remoteAddress), () => next());
+function esploraClientContext(req, res, next) {
+    visitor.run({ client: clientKey(req.headers['cf-connecting-ip'], req.socket?.remoteAddress), res }, () => next());
 }
 exports.esploraClientContext = esploraClientContext;
 /** The visitor of the current request, or undefined outside one (the backend's own work). */
 function currentEsploraClient() {
-    return visitorClient.getStore();
+    return visitor.getStore()?.client;
 }
 exports.currentEsploraClient = currentEsploraClient;
+/** Whether the visitor of the current request has closed the connection. */
+function visitorIsGone() {
+    return visitor.getStore()?.res.destroyed === true;
+}
+exports.visitorIsGone = visitorIsGone;
 /** The websocket's `track-tx` lookup of a txid outside the mempool: one Esplora read holding a slot of class tx for the connection's visitor. */
 function lookupTrackedTx(client, lookup, limiter) {
     return withEsploraSlot('tx', client, lookup, limiter);

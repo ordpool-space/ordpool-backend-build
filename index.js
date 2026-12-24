@@ -141,7 +141,8 @@ class Server {
     /** @asyncSafe */
     async startServer(worker = false) {
         logger_1.default.notice(`Starting Mempool Server${worker ? ' (worker)' : ''}... (${backend_info_1.default.getShortCommitHash()})`);
-        // HACK --- Ordpool: report hidden-list entries that hide nothing
+        // HACK --- Ordpool: read the hidden list, and report configured entries that hide nothing
+        (0, hidden_content_1.loadHiddenList)();
         (0, hidden_content_1.checkHiddenList)();
         // Register cleanup listeners for exit events
         ['SIGHUP', 'SIGINT', 'SIGTERM', 'SIGUSR1', 'SIGUSR2'].forEach(event => {

@@ -69,6 +69,11 @@ class BitcoinRoutes {
             'blocks', 'blocks/:height', 'block/:hash', 'block/:hash/summary', 'block/:hash/tx/:txid/summary',
             'blocks-bulk/:from', 'blocks-bulk/:from/:to',
         ].map((p) => config_1.default.MEMPOOL.API_URL_PREFIX + p), (0, esplora_proxy_limits_1.esploraVisitorSlot)('block'));
+        // HACK -- Ordpool: these ask bitcoind per visitor request and share the
+        // slots of the same work through the Esplora proxy.
+        app.get(config_1.default.MEMPOOL.API_URL_PREFIX + 'validate-address/:address', (0, esplora_proxy_limits_1.coreVisitorSlot)('tx'));
+        app.post(config_1.default.MEMPOOL.API_URL_PREFIX + 'prevouts', (0, esplora_proxy_limits_1.coreVisitorSlot)('tx'));
+        app.post(['tx/push', 'txs/package'].map((p) => config_1.default.MEMPOOL.API_URL_PREFIX + p), (0, esplora_proxy_limits_1.coreVisitorSlot)('broadcast'));
         app
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'transaction-times', this.getTransactionTimes)
             .get(config_1.default.MEMPOOL.API_URL_PREFIX + 'cpfp/:txId', this.$getCpfpInfo)
@@ -1295,6 +1300,10 @@ class BitcoinRoutes {
                     }
                 }
                 else {
+                    // HACK -- Ordpool: a closed connection gives its slot back, so nothing more is asked for it.
+                    if (res.destroyed) {
+                        return;
+                    }
                     try {
                         const rawPrevout = await bitcoin_client_1.default.getTxOut(outpoint.txid, outpoint.vout, false);
                         if (rawPrevout) {

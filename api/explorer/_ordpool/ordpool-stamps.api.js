@@ -1,7 +1,25 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 const ordpool_parser_1 = require("ordpool-parser");
+const parsed_content_1 = require("../../_ordpool/parsed-content");
 const ordpool_tx_fetch_helper_1 = require("./ordpool-tx-fetch.helper");
+const STAMP = {
+    kind: 'stamp',
+    parse: (transaction) => {
+        const parsed = ordpool_parser_1.StampParserService.parse(transaction);
+        // StampParserService can also return ParsedSrc20/Src721/Src101 protocol
+        // wrappers when the stamp's payload is one of those formats. Those don't
+        // carry raw renderable bytes (their getDataRaw is the protocol payload,
+        // not the underlying image), so we only accept ParsedStamp here.
+        if (parsed?.type !== ordpool_parser_1.DigitalArtifactType.Stamp) {
+            return undefined;
+        }
+        const stamp = parsed;
+        return { contentType: (0, parsed_content_1.ownText)(stamp.contentType), data: Uint8Array.from(stamp.getDataRaw()) };
+    },
+    bytes: (stamp) => 500 + (stamp ? stamp.data.length + 2 * stamp.contentType.length : 0),
+};
+const THE_STAMP = { name: 'stamp', of: (stamp) => stamp, bytes: STAMP.bytes };
 /**
  * Resolve a txid to its parsed stamp, if any.
  *
@@ -15,20 +33,11 @@ const ordpool_tx_fetch_helper_1 = require("./ordpool-tx-fetch.helper");
  * them the bytes.
  */
 class OrdpoolStampsApi {
-    async $getStamp(txid) {
-        const transaction = await (0, ordpool_tx_fetch_helper_1.$fetchTxByTxid)(txid);
-        if (!transaction) {
-            return undefined;
-        }
-        // StampParserService can also return ParsedSrc20/Src721/Src101 protocol
-        // wrappers when the stamp's payload is one of those formats. Those don't
-        // carry raw renderable bytes (their getDataRaw is the protocol payload,
-        // not the underlying image), so we only accept ParsedStamp here.
-        const parsed = ordpool_parser_1.StampParserService.parse(transaction);
-        if (parsed && parsed.type === ordpool_parser_1.DigitalArtifactType.Stamp) {
-            return parsed;
-        }
-        return undefined;
+    $getStamp(txid) {
+        return parsed_content_1.parsedContent.get({
+            reading: STAMP, part: THE_STAMP, txid, fetchTx: ordpool_tx_fetch_helper_1.$fetchTxByTxid, usesPlace: false,
+            use: ({ contentType, data }, settled) => ({ settled, contentType, getDataRaw: () => data }),
+        });
     }
 }
 exports.default = new OrdpoolStampsApi();
