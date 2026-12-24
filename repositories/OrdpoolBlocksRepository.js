@@ -377,23 +377,25 @@ class OrdpoolBlocksRepository {
         }
         try {
             const stats = block.extras.ordpoolStats;
-            // SQL is precomputed at module load; per-call work is just materialising
-            // the param values. Positional alignment is preserved because both
-            // the SQL and the params iterate ORDPOOL_STATS_COLUMNS in the same order.
-            const params = [block.id, block.height, ...exports.ORDPOOL_STATS_COLUMNS.map(c => c.val(stats))];
-            await database_1.default.$transaction(async (query) => {
-                // The row of ordpool_stats comes first: its lock lets a second writer
-                // of the same block wait until this one is through.
-                await query(ORDPOOL_STATS_INSERT_SQL, params);
-                await this.clearTokenActivity(query, block.id);
-                await this.saveTokenActivity(query, block.id, block.height, stats);
-            });
+            await database_1.default.$transaction((query) => this.writeBlockOrdpoolStats(query, block.id, block.height, stats));
             logger_1.default.debug(`$saveBlockOrdpoolStatsInDatabase() - Block ${block.height} successfully stored!`, 'Ordpool');
         }
         catch (e) {
             logger_1.default.err('Cannot save indexed block into ordpool_stats. Reason: ' + (e instanceof Error ? e.message : e), 'Ordpool');
             throw e;
         }
+    }
+    /** Writes the stats of one block into all their tables, in the transaction `query` belongs to. */
+    async writeBlockOrdpoolStats(query, hash, height, stats) {
+        // SQL is precomputed at module load; per-call work is just materialising
+        // the param values. Positional alignment is preserved because both
+        // the SQL and the params iterate ORDPOOL_STATS_COLUMNS in the same order.
+        const params = [hash, height, ...exports.ORDPOOL_STATS_COLUMNS.map(c => c.val(stats))];
+        // The row of ordpool_stats comes first: its lock lets a second writer
+        // of the same block wait until this one is through.
+        await query(ORDPOOL_STATS_INSERT_SQL, params);
+        await this.clearTokenActivity(query, hash);
+        await this.saveTokenActivity(query, hash, height, stats);
     }
     /**
      * Removes what the satellite tables hold for a block, so that an entry the

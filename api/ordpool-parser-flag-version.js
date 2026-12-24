@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.ORDPOOL_PARSER_FLAG_GENERATION = void 0;
+exports.RECALCULATED_FLAG_GENERATION = exports.ORDPOOL_PARSER_FLAG_GENERATION = void 0;
 /**
  * Single source of truth for "what generation of ordpool-parser flag bits
  * the running code understands". Bump this every time the parser adds a
@@ -38,3 +38,14 @@ exports.ORDPOOL_PARSER_FLAG_GENERATION = void 0;
  *        ciborium, tag keys are compared as bytes
  */
 exports.ORDPOOL_PARSER_FLAG_GENERATION = 5;
+/**
+ * The generation `tasks/_ordpool/recalculate-blocks.ts` stores with the blocks
+ * it computes again. A block whose stored generation is at least this one is
+ * done. It is above ORDPOOL_PARSER_FLAG_GENERATION, so the backend leaves both
+ * kinds of rows alone: the ones on its own generation, which nobody asked to
+ * recompute, and the recalculated ones, which it must not write back.
+ *
+ * When a rule for the flags changes after blocks were stored with this
+ * number, it goes up by one, otherwise those blocks count as done.
+ */
+exports.RECALCULATED_FLAG_GENERATION = 6;

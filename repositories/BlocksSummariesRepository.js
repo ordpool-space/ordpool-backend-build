@@ -6,6 +6,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const common_1 = require("../api/common");
 const database_1 = __importDefault(require("../database"));
 const logger_1 = __importDefault(require("../logger"));
+const ordpool_parser_flag_version_1 = require("../api/ordpool-parser-flag-version");
 class BlocksSummariesRepository {
     /** @asyncSafe */
     async $getByBlockId(id) {
@@ -25,10 +26,16 @@ class BlocksSummariesRepository {
     async $saveTransactions(blockHeight, blockId, transactions, version) {
         try {
             const transactionsStr = JSON.stringify(transactions);
+            // HACK -- Ordpool: a row of a higher generation than this code knows comes from
+            // tasks/_ordpool/recalculate-blocks.ts and stays as it is. `version` is assigned last,
+            // because the condition of the first assignment reads the stored value.
+            const keep = Math.max(version, ordpool_parser_flag_version_1.ORDPOOL_PARSER_FLAG_GENERATION);
             await database_1.default.query(`
         INSERT INTO blocks_summaries
         SET height = ?, transactions = ?, id = ?, version = ?
-        ON DUPLICATE KEY UPDATE transactions = ?, version = ?`, [blockHeight, transactionsStr, blockId, version, transactionsStr, version]);
+        ON DUPLICATE KEY UPDATE
+          transactions = IF(version > ?, transactions, ?),
+          version = IF(version > ?, version, ?)`, [blockHeight, transactionsStr, blockId, version, keep, transactionsStr, keep, version]);
         }
         catch (e) {
             logger_1.default.debug(`Cannot save block summary transactions for ${blockId}. Reason: ${e instanceof Error ? e.message : e}`);

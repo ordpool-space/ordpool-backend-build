@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.OrdpoolStatsDaily = exports.REFRESH_INTERVAL_MS = exports.getSatelliteRollupRead = exports.buildSatelliteUpsert = exports.satelliteRollupDdls = exports.SATELLITE_ROLLUPS = exports.rollupGroupBy = exports.getRollupSelectClause = exports.buildUpsertQuery = exports.rollupTableDdl = exports.getLiveSelectClause = exports.isChartType = exports.isRollupChart = exports.CHART_METRICS = void 0;
+exports.OrdpoolStatsDaily = exports.REFRESH_INTERVAL_MS = exports.findDayDifferences = exports.rebuildDay = exports.getSatelliteRollupRead = exports.buildSatelliteUpsert = exports.satelliteRollupDdls = exports.SATELLITE_ROLLUPS = exports.rollupGroupBy = exports.getRollupSelectClause = exports.buildUpsertQuery = exports.rollupTableDdl = exports.getLiveSelectClause = exports.isChartType = exports.isRollupChart = exports.CHART_METRICS = void 0;
 const ordpool_parser_1 = require("ordpool-parser");
 const config_1 = __importDefault(require("../../../config"));
 const database_1 = __importDefault(require("../../../database"));
@@ -341,6 +341,88 @@ function getSatelliteRollupRead(chartType, interval, aggregation) {
     ORDER BY minTime DESC${cfg.discriminator ? `, d.${cfg.discriminator.col}` : ''}`;
 }
 exports.getSatelliteRollupRead = getSatelliteRollupRead;
+/** The satellite rollups whose source tables belong to the stats of a block. The calendar commits (`ots`) come from their own poller. */
+const BLOCK_SATELLITE_ROLLUPS = exports.SATELLITE_ROLLUPS.flatMap((cfg) => cfg.discriminator ? [{ ...cfg, discriminator: cfg.discriminator }] : []);
+/**
+ * Builds the rows of one calendar day anew, in the transaction `query` belongs
+ * to. The rows go first: an upsert alone would leave a message type or an
+ * operation standing that no block of the day has any more.
+ */
+async function rebuildDay(query, day, firstInscriptionHeight) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+        throw new Error(`Not a calendar day: ${day}`);
+    }
+    // A range on the column itself, so that only the blocks of the day are read and locked.
+    const ofDay = `\n        AND b.blockTimestamp >= '${day}' AND b.blockTimestamp < '${day}' + INTERVAL 1 DAY`;
+    await query('DELETE FROM ordpool_stats_daily WHERE `day` = ?', [day]);
+    await query(buildUpsertQuery(firstInscriptionHeight, ofDay));
+    for (const cfg of BLOCK_SATELLITE_ROLLUPS) {
+        await query(`DELETE FROM ${cfg.rollupTable} WHERE \`day\` = ?`, [day]);
+        await query(buildSatelliteUpsert(cfg, firstInscriptionHeight, ofDay));
+    }
+}
+exports.rebuildDay = rebuildDay;
+/** One value per period out of the values of its blocks, as MariaDB's aggregate of the same name forms it. */
+function aggregate(agg, values) {
+    const present = values.filter((v) => v !== null && v !== undefined).map(Number);
+    if (!present.length) {
+        return null;
+    }
+    switch (agg) {
+        case 'MIN': return present.reduce((a, b) => Math.min(a, b));
+        case 'MAX': return present.reduce((a, b) => Math.max(a, b));
+        default: return present.reduce((a, b) => a + b, 0);
+    }
+}
+/** Sums of fee rates are added up in another order than MariaDB does, so the last digits may differ. */
+const sameNumber = (a, b) => a === b || (a !== null && b !== null && Math.abs(a - b) <= 1e-9 * Math.max(Math.abs(a), Math.abs(b)));
+/**
+ * Compares the rows of one day with its blocks, added up here and not by the
+ * query that built them. Returns one line per value that differs.
+ */
+async function findDayDifferences(query, day, firstInscriptionHeight) {
+    const differences = [];
+    const compare = (name, stored, counted) => {
+        const value = stored === null || stored === undefined ? null : Number(stored);
+        if (!sameNumber(value, counted)) {
+            differences.push(`${name}: stored ${value}, counted ${counted}`);
+        }
+    };
+    const ofDay = 'b.stale = 0 AND b.height >= ? AND b.blockTimestamp >= ? AND b.blockTimestamp < ? + INTERVAL 1 DAY';
+    const params = [firstInscriptionHeight, day, day];
+    const blocks = await query(`SELECT bos.*, b.height AS blockHeight FROM blocks b LEFT JOIN ordpool_stats bos ON bos.hash = b.hash WHERE ${ofDay}`, params);
+    const [row] = await query('SELECT * FROM ordpool_stats_daily WHERE `day` = ?', [day]);
+    if (!row) {
+        return blocks.length ? ['ordpool_stats_daily: no row'] : [];
+    }
+    compare('minHeight', row.minHeight, aggregate('MIN', blocks.map((b) => b.blockHeight)));
+    compare('maxHeight', row.maxHeight, aggregate('MAX', blocks.map((b) => b.blockHeight)));
+    for (const { col, agg } of distinctRollupColumns()) {
+        const values = blocks.map((b) => b[col]);
+        if (agg === 'AVG') {
+            compare(`${col}_sum`, row[`${col}_sum`], aggregate('SUM', values));
+            compare(`${col}_cnt`, row[`${col}_cnt`], values.filter((v) => v !== null).length);
+        }
+        else {
+            compare(col, row[col], aggregate(agg, values));
+        }
+    }
+    for (const cfg of BLOCK_SATELLITE_ROLLUPS) {
+        const kind = cfg.discriminator.col;
+        const entries = await query(`SELECT sat.${kind} AS kind FROM ${cfg.sourceTable} sat JOIN blocks b ON ${cfg.joinKey} = b.hash WHERE ${ofDay}`, params);
+        const counted = new Map();
+        for (const { kind: k } of entries) {
+            counted.set(k, (counted.get(k) ?? 0) + 1);
+        }
+        const stored = await query(`SELECT ${kind} AS kind, count FROM ${cfg.rollupTable} WHERE \`day\` = ?`, [day]);
+        const storedCounts = new Map(stored.map((r) => [r.kind, r.count]));
+        for (const k of new Set([...counted.keys(), ...storedCounts.keys()])) {
+            compare(`${cfg.rollupTable} ${k}`, storedCounts.get(k), counted.get(k) ?? null);
+        }
+    }
+    return differences;
+}
+exports.findDayDifferences = findDayDifferences;
 exports.REFRESH_INTERVAL_MS = 3 * 60 * 1000;
 /** Recompute this many trailing days each tick: today's bucket always moves,
  *  and a small window absorbs late-arriving reorged/re-indexed blocks. */
