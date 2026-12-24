@@ -114,8 +114,16 @@ class BlocksRepository {
         // A stale block (outside the best chain, `stale = 1` below) writes no ordpool
         // stats: they describe what the chain carries, and the canonical block at the
         // same height already has its own row.
+        // A failure here must not keep the block itself out of the database: a block
+        // without a stats row is what the missing-stats indexer looks for, so it
+        // retries. If the database is unreachable, the INSERT below throws.
         if (!block.stale) {
-            await OrdpoolBlocksRepository_1.default.saveBlockOrdpoolStatsInDatabase(block);
+            try {
+                await OrdpoolBlocksRepository_1.default.saveBlockOrdpoolStatsInDatabase(block);
+            }
+            catch (e) {
+                logger_1.default.err(`Block ${block.height} is saved without its ordpool stats, the missing-stats indexer retries them. Reason: ` + (e instanceof Error ? e.message : e), 'Ordpool');
+            }
         }
         try {
             const query = `INSERT INTO blocks(
