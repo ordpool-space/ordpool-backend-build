@@ -7,9 +7,11 @@
 // /64, as in esplora-proxy-limits.ts) is closed at once with 1013 "Try Again
 // Later"; the frontend then reconnects with backoff.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.WebsocketConnectionLimiter = exports.WEBSOCKET_LIMITS_DEFAULTS = exports.WEBSOCKET_TRY_AGAIN_LATER = void 0;
+exports.WebsocketConnectionLimiter = exports.WEBSOCKET_LIMITS_DEFAULTS = exports.WEBSOCKET_CLOSE_GRACE_MS = exports.WEBSOCKET_TRY_AGAIN_LATER = void 0;
 /** Close code for a refused connection (RFC 6455 registry: Try Again Later). */
 exports.WEBSOCKET_TRY_AGAIN_LATER = 1013;
+/** How long a connection closed that way has to answer the close. */
+exports.WEBSOCKET_CLOSE_GRACE_MS = 2000;
 /** Defaults of config WEBSOCKET_LIMITS. */
 exports.WEBSOCKET_LIMITS_DEFAULTS = {
     'MAX_CONNECTIONS': 10000,
