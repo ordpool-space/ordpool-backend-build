@@ -3,7 +3,10 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+const ordpool_parser_1 = require("ordpool-parser");
+const config_1 = __importDefault(require("../config"));
 const database_1 = __importDefault(require("../database"));
+const ordpool_stats_daily_1 = require("../api/explorer/_ordpool/ordpool-stats-daily");
 const logger_1 = __importDefault(require("../logger"));
 function toHex(buf) {
     if (!buf)
@@ -93,6 +96,42 @@ class OrdpoolOtsRepository {
     async repairFee(txid, fee, feerate) {
         const [result] = await database_1.default.query(`UPDATE ordpool_stats_ots SET fee = ?, feerate = ? WHERE txid = ? AND fee = 0`, [fee, feerate, txid]);
         return (result?.affectedRows ?? 0) > 0;
+    }
+    /**
+     * Confirmed rows whose block is not in our chain: we know it as stale, or not
+     * at all at that height. In txid order, starting after `after` when given.
+     */
+    async getConfirmedOutsideChain(limit, after = '') {
+        const [rows] = await database_1.default.query(`SELECT o.txid, o.blockhash, COALESCE(b.stale, 0) AS stale
+         FROM ordpool_stats_ots o
+         LEFT JOIN blocks b ON b.hash = o.blockhash
+         WHERE o.confirmed_at IS NOT NULL AND o.txid > ?
+           AND (b.hash IS NULL OR b.stale = 1 OR b.height <> o.blockheight)
+         ORDER BY o.txid ASC
+         LIMIT ?`, [after, limit]);
+        return rows.map(r => ({ txid: r.txid, blockhash: r.blockhash, stale: Number(r.stale) === 1 }));
+    }
+    /**
+     * Moves a confirmed row from the block `from` to the block its transaction
+     * is in, or back to unconfirmed when it is in none. A row that names another
+     * block by now is left alone. The daily counts of both blocks' days are built
+     * anew in the same transaction, because a day further back is not refreshed
+     * any more.
+     */
+    async moveToBlock(txid, from, block) {
+        return database_1.default.$transaction(async (query) => {
+            const result = await query(block
+                ? `UPDATE ordpool_stats_ots SET blockhash = ?, blockheight = ?, blocktime = ? WHERE txid = ? AND blockhash = ?`
+                : `UPDATE ordpool_stats_ots SET confirmed_at = NULL, blockhash = NULL, blockheight = NULL, blocktime = NULL, fee = NULL, feerate = NULL WHERE txid = ? AND blockhash = ?`, block ? [block.blockhash, block.blockheight, block.blocktime, txid, from] : [txid, from]);
+            if (result.affectedRows === 0) {
+                return false;
+            }
+            const days = await query(`SELECT DISTINCT DATE_FORMAT(blockTimestamp, '%Y-%m-%d') AS day FROM blocks WHERE hash IN (?, ?) ORDER BY day`, [from, block?.blockhash ?? from]);
+            for (const { day } of days) {
+                await (0, ordpool_stats_daily_1.rebuildOtsDay)(query, day, (0, ordpool_parser_1.getFirstInscriptionHeight)(config_1.default.MEMPOOL.NETWORK));
+            }
+            return true;
+        });
     }
     async getByTxid(txid) {
         const [rows] = await database_1.default.query(`SELECT txid, calendar, merkle_root, first_seen_at, confirmed_at,

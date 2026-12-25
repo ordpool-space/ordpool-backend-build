@@ -3,7 +3,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.OrdpoolStatsDaily = exports.REFRESH_INTERVAL_MS = exports.findDayDifferences = exports.rebuildDay = exports.getSatelliteRollupRead = exports.buildSatelliteUpsert = exports.satelliteRollupDdls = exports.SATELLITE_ROLLUPS = exports.rollupGroupBy = exports.getRollupSelectClause = exports.buildUpsertQuery = exports.rollupTableDdl = exports.getLiveSelectClause = exports.isChartType = exports.isRollupChart = exports.CHART_METRICS = void 0;
+exports.OrdpoolStatsDaily = exports.REFRESH_INTERVAL_MS = exports.findDayDifferences = exports.rebuildOtsDay = exports.rebuildDay = exports.getSatelliteRollupRead = exports.buildSatelliteUpsert = exports.satelliteRollupDdls = exports.SATELLITE_ROLLUPS = exports.rollupGroupBy = exports.getRollupSelectClause = exports.buildUpsertQuery = exports.rollupTableDdl = exports.getLiveSelectClause = exports.isChartType = exports.isRollupChart = exports.CHART_METRICS = void 0;
 const ordpool_parser_1 = require("ordpool-parser");
 const config_1 = __importDefault(require("../../../config"));
 const database_1 = __importDefault(require("../../../database"));
@@ -349,19 +349,31 @@ const BLOCK_SATELLITE_ROLLUPS = exports.SATELLITE_ROLLUPS.flatMap((cfg) => cfg.d
  * operation standing that no block of the day has any more.
  */
 async function rebuildDay(query, day, firstInscriptionHeight) {
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) {
-        throw new Error(`Not a calendar day: ${day}`);
-    }
-    // A range on the column itself, so that only the blocks of the day are read and locked.
-    const ofDay = `\n        AND b.blockTimestamp >= '${day}' AND b.blockTimestamp < '${day}' + INTERVAL 1 DAY`;
+    const ofDay = onDay(day);
     await query('DELETE FROM ordpool_stats_daily WHERE `day` = ?', [day]);
     await query(buildUpsertQuery(firstInscriptionHeight, ofDay));
     for (const cfg of BLOCK_SATELLITE_ROLLUPS) {
-        await query(`DELETE FROM ${cfg.rollupTable} WHERE \`day\` = ?`, [day]);
-        await query(buildSatelliteUpsert(cfg, firstInscriptionHeight, ofDay));
+        await rebuildSatelliteDay(query, cfg, day, firstInscriptionHeight);
     }
 }
 exports.rebuildDay = rebuildDay;
+/** Builds the calendar commits of one day anew, in the transaction `query` belongs to. */
+async function rebuildOtsDay(query, day, firstInscriptionHeight) {
+    await rebuildSatelliteDay(query, exports.SATELLITE_ROLLUPS.find((cfg) => cfg.chartType === 'ots'), day, firstInscriptionHeight); // why: the constant above holds it
+}
+exports.rebuildOtsDay = rebuildOtsDay;
+async function rebuildSatelliteDay(query, cfg, day, firstInscriptionHeight) {
+    const ofDay = onDay(day);
+    await query(`DELETE FROM ${cfg.rollupTable} WHERE \`day\` = ?`, [day]);
+    await query(buildSatelliteUpsert(cfg, firstInscriptionHeight, ofDay));
+}
+/** The condition for the blocks of one day: a range on the column itself, so that only they are read and locked. */
+function onDay(day) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+        throw new Error(`Not a calendar day: ${day}`);
+    }
+    return `\n        AND b.blockTimestamp >= '${day}' AND b.blockTimestamp < '${day}' + INTERVAL 1 DAY`;
+}
 /** One value per period out of the values of its blocks, as MariaDB's aggregate of the same name forms it. */
 function aggregate(agg, values) {
     const present = values.filter((v) => v !== null && v !== undefined).map(Number);

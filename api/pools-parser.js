@@ -148,6 +148,7 @@ class PoolsParser {
     }
     matchBlockMiner(scriptsig, addresses, pools) {
         const asciiScriptSig = transaction_utils_1.default.hex2ascii(scriptsig);
+        const lowerCaseScriptSig = asciiScriptSig.toLowerCase(); // HACK -- Ordpool
         for (let i = 0; i < pools.length; ++i) {
             if (addresses.length) {
                 const poolAddresses = typeof pools[i].addresses === 'string' ?
@@ -161,9 +162,14 @@ class PoolsParser {
             const regexes = typeof pools[i].regexes === 'string' ?
                 JSON.parse(pools[i].regexes) : pools[i].regexes;
             for (let y = 0; y < regexes.length; ++y) {
+                /* HACK -- Ordpool: a tag is a text, not a pattern
                 const regex = new RegExp(regexes[y], 'i');
                 const match = asciiScriptSig.match(regex);
                 if (match !== null) {
+                  return pools[i];
+                }
+                */
+                if (lowerCaseScriptSig.includes(regexes[y].toLowerCase())) {
                     return pools[i];
                 }
             }
@@ -232,6 +238,7 @@ class PoolsParser {
         else {
             pools = this.miningPools;
         }
+        const unknownPoolId = pools.find((pool) => pool.uniqueId === 0)?.id; // HACK -- Ordpool
         let changed = 0;
         for (const block of blocks) {
             const addresses = JSON.parse(block.coinbase_addresses) || [];
@@ -239,6 +246,11 @@ class PoolsParser {
             if (newPool && newPool.id !== block.pool_id) {
                 changed++;
                 await BlocksRepository_1.default.$savePool(block.hash, newPool.id, connection);
+            }
+            else if (!newPool && unknownPoolId !== undefined && block.pool_id !== unknownPoolId) {
+                // HACK -- Ordpool: no definition names this block's miner, so it is unknown.
+                changed++;
+                await BlocksRepository_1.default.$savePool(block.hash, unknownPoolId, connection);
             }
         }
         logger_1.default.info(`${changed} blocks assigned to a new pool`, logger_1.default.tags.mining);

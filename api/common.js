@@ -824,9 +824,15 @@ class Common {
             flags,
         };
     }
-    // HACK -- Ordpool: async, parallelised via Promise.all
+    // HACK -- Ordpool: async, one after another. The parser pauses between two
+    // transactions so that other work gets its turn; started all at once, their
+    // pauses would end together and the work would follow in one piece.
     static async classifyTransactions(txs, height) {
-        return Promise.all(txs.map(tx => Common.classifyTransaction(tx, height)));
+        const classified = [];
+        for (const tx of txs) {
+            classified.push(await Common.classifyTransaction(tx, height));
+        }
+        return classified;
     }
     static stripTransaction(tx) {
         return {

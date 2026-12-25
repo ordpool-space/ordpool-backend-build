@@ -11,6 +11,9 @@ const ordpool_ots_txid_set_1 = __importDefault(require("./ordpool-ots-txid-set")
 const ordpool_ots_poller_1 = require("./ordpool-ots-poller");
 const ordpool_ots_user_agent_1 = require("./ordpool-ots-user-agent");
 const esplora_fetch_1 = require("./_ordpool/esplora-fetch");
+const ordpool_fetch_1 = require("./ordpool-fetch");
+/** For a calendar's JSON and for one transaction. */
+const READ_LIMITS = { timeoutMs: 12 * 1000, maxBytes: 4 * 1024 * 1024 };
 /** Hex of `OP_RETURN (0x6a) OP_PUSHBYTES_32 (0x20)`, i.e. the canonical OTS scriptPubKey prefix. */
 const OTS_OP_RETURN_PREFIX = '6a20';
 /**
@@ -77,12 +80,12 @@ class OrdpoolOtsBackfill {
     }
     /** Fetch the most-recent confirmed calendar tx from the calendar's own JSON. */
     async getSeedTxid(calendarUrl) {
-        const res = await this.fetchImpl(calendarUrl, {
+        const res = await (0, ordpool_fetch_1.fetchWithTimeout)(calendarUrl, {
             headers: {
                 'Accept': 'application/json',
                 'User-Agent': ordpool_ots_user_agent_1.OTS_OUTBOUND_USER_AGENT,
             },
-        });
+        }, READ_LIMITS, this.fetchImpl);
         if (!res.ok)
             return null;
         const body = await res.json();
@@ -99,7 +102,7 @@ class OrdpoolOtsBackfill {
     /** Fetch one tx from electrs in our minimal shape. */
     async fetchTx(txid) {
         try {
-            const res = await this.fetchImpl(`${this.esploraBase}/tx/${txid}`);
+            const res = await (0, ordpool_fetch_1.fetchWithTimeout)(`${this.esploraBase}/tx/${txid}`, {}, READ_LIMITS, this.fetchImpl);
             if (!res.ok)
                 return null;
             return await res.json();

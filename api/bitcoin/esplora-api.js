@@ -30,6 +30,7 @@ exports.ADDRESS_SUMMARY_MAX_LIMIT = void 0;
 const config_1 = __importDefault(require("../../config"));
 const axios_1 = __importStar(require("axios"));
 const sh_creates_fallback_1 = require("../_ordpool/sh-creates-fallback");
+const visitor_work_1 = require("../_ordpool/visitor-work"); // HACK -- Ordpool
 const rbitcoin_readiness_1 = require("../_ordpool/rbitcoin-readiness");
 const http_1 = __importDefault(require("http"));
 const https_1 = __importDefault(require("https"));
@@ -408,9 +409,10 @@ class FailoverRouter {
         if (data?.params) {
             axiosConfig.params = data.params;
         }
-        return (method === 'post'
-            ? this.requestConnection.post(url, data, axiosConfig)
-            : this.requestConnection.get(url, axiosConfig)).then((response) => { host.failures = Math.max(0, host.failures - 1); return response.data; })
+        // HACK -- Ordpool: a request for a visitor has a total duration (visitor-work.ts)
+        return (0, visitor_work_1.fetchForCaller)((signal) => method === 'post'
+            ? this.requestConnection.post(url, data, { ...axiosConfig, signal })
+            : this.requestConnection.get(url, { ...axiosConfig, signal })).then((response) => { host.failures = Math.max(0, host.failures - 1); return response.data; })
             .catch((e) => {
             // HACK -- Ordpool: no server on rbitcoin's socket (a restart) closes the
             // readiness gate at once; the caller gets EsploraNotReadyError as for a
@@ -425,10 +427,16 @@ class FailoverRouter {
             const shFallbackUrl = config_1.default.ESPLORA.SH_CREATES_FALLBACK_URL;
             if (host.socket && shFallbackUrl && method === 'get' && (0, sh_creates_fallback_1.isAddressRoute)(path) && (0, sh_creates_fallback_1.isShCreatesCapRefusal)(e?.response?.status, e?.response?.data)) {
                 (0, sh_creates_fallback_1.logShCreatesFallback)('esplora-api', path);
-                return this.requestConnection.get(shFallbackUrl.replace(/\/+$/, '') + path, { ...axiosConfig, socketPath: undefined })
+                return (0, visitor_work_1.fetchForCaller)((signal) => this.requestConnection.get(shFallbackUrl.replace(/\/+$/, '') + path, { ...axiosConfig, socketPath: undefined, signal }))
                     .then((response) => response.data);
             }
             if (host.socket && (0, sh_creates_fallback_1.isShCreatesCapRefusal)(e?.response?.status, e?.response?.data)) {
+                throw e;
+            }
+            // HACK -- Ordpool: a request cut off for its visitor says nothing about the
+            // host; one the host leaves unanswered runs into REQUEST_TIMEOUT and counts.
+            if (e?.code === 'ERR_CANCELED') {
+                logger_1.default.warn(`esplora request cut off ${host.host}${path}`);
                 throw e;
             }
             let fallbackHost = this.fallbackHost;

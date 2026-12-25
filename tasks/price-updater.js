@@ -37,6 +37,7 @@ const coinbase_api_1 = __importDefault(require("./price-feeds/coinbase-api"));
 const gemini_api_1 = __importDefault(require("./price-feeds/gemini-api"));
 const kraken_api_1 = __importDefault(require("./price-feeds/kraken-api"));
 const free_currency_api_1 = __importDefault(require("./price-feeds/free-currency-api"));
+const price_slots_1 = require("./_ordpool/price-slots"); // HACK -- Ordpool
 function getMedian(arr) {
     const sortedArr = arr.slice().sort((a, b) => a - b);
     const mid = Math.floor(sortedArr.length / 2);
@@ -346,6 +347,10 @@ class PriceUpdater {
                 if (existingPriceTimes.has(parseInt(time, 10))) {
                     continue;
                 }
+                // HACK -- Ordpool
+                if (!(0, price_slots_1.isPriceTime)(Number(time))) {
+                    continue;
+                }
                 if (grouped[time] === undefined) {
                     grouped[time] = {
                         USD: [], EUR: [], GBP: [], CAD: [], CHF: [], AUD: [], JPY: []
@@ -361,7 +366,13 @@ class PriceUpdater {
         }
         // Average prices and insert everything into the db
         let totalInserted = 0;
+        const storedPrices = await PricesRepository_1.default.$getPricesTimesAndId(); // HACK -- Ordpool
         for (const time in grouped) {
+            // HACK -- Ordpool: with one exchange there is no median, so its price must fit the stored ones
+            if (grouped[time].USD.length === 1 && !(0, price_slots_1.fitsStoredPrices)(Number(time), grouped[time].USD[0], storedPrices)) {
+                logger_1.default.warn(`Ignoring the BTC/USD price ${grouped[time].USD[0]} for ${time}: one exchange reports it, and it does not fit the stored prices`, logger_1.default.tags.mining);
+                continue;
+            }
             const prices = this.getEmptyPricesObj();
             for (const currency in grouped[time]) {
                 if (grouped[time][currency].length === 0) {

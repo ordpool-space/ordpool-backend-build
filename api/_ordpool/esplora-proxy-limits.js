@@ -9,6 +9,7 @@ const net_1 = require("net");
 const config_1 = __importDefault(require("../../config"));
 const logger_1 = __importDefault(require("../../logger"));
 const rbitcoin_readiness_1 = require("./rbitcoin-readiness");
+const visitor_work_1 = require("./visitor-work");
 exports.ESPLORA_ROUTE_CLASSES = ['address', 'tx', 'block', 'broadcast'];
 /** The limits from config `ESPLORA_PROXY`. */
 function esploraProxyLimitsFromConfig() {
@@ -267,7 +268,7 @@ async function withEsploraSlot(cls, client, fn, limiter = sharedEsploraLimiter()
         throw new EsploraBusyError(cls);
     }
     try {
-        return await fn();
+        return await (0, visitor_work_1.runForVisitor)(new visitor_work_1.VisitorWork(), fn);
     }
     finally {
         release();
@@ -277,8 +278,9 @@ exports.withEsploraSlot = withEsploraSlot;
 /**
  * Express middleware for a visitor route whose handler calls Esplora: the
  * handler runs holding a slot of `cls` and the slot is freed when the response
- * closes. A request that gets no slot in time is 503 with Retry-After; one whose
- * client leaves while waiting leaves the queue.
+ * closes and no Esplora request of the handler is under way any more. A request
+ * that gets no slot in time is 503 with Retry-After; one whose client leaves
+ * while waiting leaves the queue.
  */
 function esploraVisitorSlot(cls, limiter, retryAfterS) {
     return visitorSlot(cls, true, limiter, retryAfterS);
@@ -302,8 +304,9 @@ function visitorSlot(cls, asksEsplora, limiter, retryAfterS) {
         }
         const ticket = l.acquire(cls, clientKey(req.headers['cf-connecting-ip'], req.socket?.remoteAddress));
         let release = null;
+        const work = new visitor_work_1.VisitorWork(undefined, () => res.destroyed);
         res.on('close', () => { if (release) {
-            release();
+            work.whenIdle(release);
         }
         else {
             ticket.cancel();
@@ -320,7 +323,7 @@ function visitorSlot(cls, asksEsplora, limiter, retryAfterS) {
                 return;
             }
             release = granted;
-            next();
+            (0, visitor_work_1.runForVisitor)(work, () => next());
         });
     };
 }

@@ -7,6 +7,7 @@ const logger_1 = __importDefault(require("../../logger"));
 const PricesRepository_1 = __importDefault(require("../../repositories/PricesRepository"));
 const axios_query_1 = require("../../utils/axios-query");
 const price_updater_1 = __importDefault(require("../price-updater"));
+const price_slots_1 = require("../_ordpool/price-slots"); // HACK -- Ordpool
 // Prices are stored in FLOAT columns, which MySQL returns rounded to six significant
 // digits, so a stored price can differ from the exchange's value by up to 5 parts per million
 function isSamePrice(stored, exchange) {
@@ -97,6 +98,10 @@ class KrakenApi {
                 const time = parseInt(price[0], 10);
                 const open = parseFloat(price[1]);
                 const close = parseFloat(price[4]);
+                // HACK -- Ordpool
+                if (!(0, price_slots_1.isPriceTime)(time)) {
+                    continue;
+                }
                 candleCurrencies[time] = candleCurrencies[time] || new Set();
                 candleCurrencies[time].add(currency);
                 const stored = storedPrices.get(time);

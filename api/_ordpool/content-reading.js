@@ -2,6 +2,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.contentReader = exports.ContentReader = exports.CONTENT_READING_LIMITS = void 0;
 const esplora_proxy_limits_1 = require("./esplora-proxy-limits");
+const visitor_work_1 = require("./visitor-work");
 /**
  * Four visitors at their share fill the class. A page asks for a dozen
  * contents at once; those over the share of its visitor wait for a place.
@@ -35,6 +36,7 @@ class ContentReader {
             throw new esplora_proxy_limits_1.EsploraBusyError('content');
         }
         let over = false;
+        const end = new AbortController();
         let timer;
         try {
             // Nobody is left to read the answer, so nothing is fetched for it.
@@ -44,10 +46,11 @@ class ContentReader {
             const tooLong = new Promise((_, reject) => {
                 timer = setTimeout(() => reject(new Error(`reading a transaction took longer than ${this.limits.maxHoldMs} ms`)), this.limits.maxHoldMs);
             });
-            return await Promise.race([this.fetchAndRead(fetchTx, readTx, () => over), tooLong]);
+            return await Promise.race([(0, visitor_work_1.runForVisitor)(new visitor_work_1.VisitorWork(end.signal), () => this.fetchAndRead(fetchTx, readTx, () => over)), tooLong]);
         }
         finally {
             over = true;
+            end.abort();
             clearTimeout(timer);
             release();
         }

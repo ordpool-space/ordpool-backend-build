@@ -1,4 +1,27 @@
 "use strict";
+var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    var desc = Object.getOwnPropertyDescriptor(m, k);
+    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+      desc = { enumerable: true, get: function() { return m[k]; } };
+    }
+    Object.defineProperty(o, k2, desc);
+}) : (function(o, m, k, k2) {
+    if (k2 === undefined) k2 = k;
+    o[k2] = m[k];
+}));
+var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+    Object.defineProperty(o, "default", { enumerable: true, value: v });
+}) : function(o, v) {
+    o["default"] = v;
+});
+var __importStar = (this && this.__importStar) || function (mod) {
+    if (mod && mod.__esModule) return mod;
+    var result = {};
+    if (mod != null) for (var k in mod) if (k !== "default" && Object.prototype.hasOwnProperty.call(mod, k)) __createBinding(result, mod, k);
+    __setModuleDefault(result, mod);
+    return result;
+};
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
@@ -11,7 +34,7 @@ const logger_1 = __importDefault(require("../../../logger"));
 const blocks_1 = __importDefault(require("../../blocks"));
 const bitcoin_api_factory_1 = __importDefault(require("../../bitcoin/bitcoin-api-factory"));
 const ordpool_missing_stats_1 = __importDefault(require("../../ordpool-missing-stats"));
-const ordpool_alkanes_metadata_1 = __importDefault(require("../../ordpool-alkanes-metadata"));
+const ordpool_alkanes_metadata_1 = __importStar(require("../../ordpool-alkanes-metadata"));
 const ordpool_fetch_1 = require("../../ordpool-fetch");
 const OrdpoolBlocksRepository_1 = __importDefault(require("../../../repositories/OrdpoolBlocksRepository"));
 const OrdpoolOtsRepository_1 = __importDefault(require("../../../repositories/OrdpoolOtsRepository"));
@@ -43,6 +66,8 @@ function sendInternalError(res, handler, e) {
  *  (deploy-happyserver/scripts/healthcheck-ping.sh) skips its OK ping,
  *  triggering a Healthchecks.io grace-expiry alert. */
 const MAX_LAG_MINUTES = 30;
+/** What the relay takes from a calendar: a proof is a few hundred bytes to a few kilobytes. */
+const OTS_RELAY_LIMITS = { timeoutMs: 10_000, maxBytes: 64 * 1024 };
 /* jscpd:ignore-start -- the ordpool route handlers share an upstream-forwarding shape
    (map upstream 200/404/else onto a response with headers), but each endpoint sets its OWN
    Cache-Control TTL per the repo's cache-policy rules, so the shape is deliberately repeated
@@ -134,7 +159,7 @@ class GeneralOrdpoolRoutes {
         try {
             const upstream = await (0, ordpool_fetch_1.fetchWithTimeout)(`https://${calendar}/timestamp/${hash}`, {
                 headers: { 'User-Agent': ordpool_ots_user_agent_1.OTS_OUTBOUND_USER_AGENT },
-            }, 10_000);
+            }, OTS_RELAY_LIMITS);
             // Always return HTTP 200 and distinguish via Content-Type:
             //   200 + application/vnd.opentimestamps.v1 + binary body  -> upgraded
             //   200 + application/json + {"status":"pending"}          -> not yet published
@@ -209,7 +234,7 @@ class GeneralOrdpoolRoutes {
                     'User-Agent': ordpool_ots_user_agent_1.OTS_OUTBOUND_USER_AGENT,
                 },
                 body,
-            }, 10_000);
+            }, OTS_RELAY_LIMITS);
             if (upstream.status === 200) {
                 const out = Buffer.from(await upstream.arrayBuffer());
                 // Pending OTS commitment subtree -- different every call, never cacheable.
@@ -397,12 +422,13 @@ class GeneralOrdpoolRoutes {
     async $getAlkaneMetadata(req, res) {
         const blockRaw = req.params.block;
         const txRaw = req.params.tx;
-        if (!/^\d+$/.test(blockRaw) || !/^\d+$/.test(txRaw)) {
+        const alkaneId = (0, ordpool_alkanes_metadata_1.alkaneIdOf)(blockRaw, txRaw);
+        if (!alkaneId) {
             res.status(400).json({ error: 'Invalid alkane id; expected non-negative integers' });
             return;
         }
         try {
-            const row = await ordpool_alkanes_metadata_1.default.$getAlkaneMetadata(BigInt(blockRaw), BigInt(txRaw));
+            const row = await ordpool_alkanes_metadata_1.default.$getAlkaneMetadata(alkaneId, (0, esplora_proxy_limits_1.clientKey)(req.headers['cf-connecting-ip'], req.socket?.remoteAddress));
             if (!row) {
                 res.status(404).json({ error: 'No metadata; alkanes RPC not configured or alkane id invalid' });
                 return;
@@ -424,6 +450,11 @@ class GeneralOrdpoolRoutes {
             });
         }
         catch (e) {
+            if (e instanceof ordpool_alkanes_metadata_1.AlkanesBusyError) {
+                res.setHeader('Cache-Control', 'no-store');
+                (0, esplora_proxy_limits_1.sendBusy)(res, ordpool_alkanes_metadata_1.ALKANES_RETRY_AFTER_S);
+                return;
+            }
             sendInternalError(res, '$getAlkaneMetadata', e);
         }
     }

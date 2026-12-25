@@ -641,7 +641,7 @@ class MempoolBlocks {
             feeRange: feeStats.feeRange,
             transactionIds: transactionIds,
             // HACK -- Ordpool: async classify
-            transactions: await Promise.all(transactions.map((tx) => common_1.Common.classifyTransaction(tx))),
+            transactions: await common_1.Common.classifyTransactions(transactions),
         };
     }
     resetUids() {

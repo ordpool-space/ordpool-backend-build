@@ -29,6 +29,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.esploraFetch = exports.makeEsploraFetch = exports.esploraTarget = void 0;
 const http = __importStar(require("http"));
 const config_1 = __importDefault(require("../../config"));
+const visitor_work_1 = require("./visitor-work");
 const rbitcoin_readiness_1 = require("./rbitcoin-readiness");
 function esploraTarget() {
     return {
@@ -108,8 +109,8 @@ function makeEsploraFetch(target, globalFetch = fetch, isReady = rbitcoin_readin
     };
 }
 exports.makeEsploraFetch = makeEsploraFetch;
-/** The production instance: the configured Esplora target, the global `fetch` for everything else. */
+/** The production instance: the configured Esplora target, the global `fetch` for everything else, with a deadline for a visitor. */
 function esploraFetch(input, init) {
-    return makeEsploraFetch(esploraTarget())(input, init);
+    return (0, visitor_work_1.fetchForCaller)((signal) => makeEsploraFetch(esploraTarget())(input, signal ? { ...init, signal: (0, visitor_work_1.firstOf)(init?.signal, signal) } : init));
 }
 exports.esploraFetch = esploraFetch;

@@ -37,6 +37,7 @@ const logger_1 = __importDefault(require("../logger"));
 const socks_proxy_agent_1 = require("socks-proxy-agent");
 const common_1 = require("../api/common");
 const BlocksRepository_1 = __importDefault(require("../repositories/BlocksRepository"));
+const usable_pools_1 = require("./_ordpool/usable-pools"); // HACK -- Ordpool
 /**
  * Maintain the most recent version of pools-v2.json
  */
@@ -72,7 +73,7 @@ class PoolsUpdater {
         const bundlePath = path.join(__dirname, '_ordpool', 'pools-v2.json');
         const raw = fs.readFileSync(bundlePath, 'utf8');
         const json = JSON.parse(raw);
-        pools_parser_1.default.setMiningPools(json);
+        pools_parser_1.default.setMiningPools((0, usable_pools_1.usablePools)(json));
         if (config_1.default.DATABASE.ENABLED === true) {
             // The in-memory blocks are still empty here (index.ts loads the block
             // caches afterwards), so a changed definition needs no recheck of them:

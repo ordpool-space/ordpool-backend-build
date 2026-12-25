@@ -74,12 +74,14 @@ const file_read_1 = require("../utils/file-read");
 const FlagValueRepository_1 = __importStar(require("../repositories/FlagValueRepository"));
 const ordpool_parser_flag_version_1 = require("./ordpool-parser-flag-version");
 const loop_yielder_1 = require("./_ordpool/loop-yielder"); // HACK -- Ordpool: chunked loops in the hourly indexer
+const visitor_work_1 = require("./_ordpool/visitor-work"); // HACK -- Ordpool
 // HACK -- Ordpool: min summary version that carries ordpool flags. Older
 // rows fall through to a fresh classify. Tied to ORDPOOL_PARSER_FLAG_GENERATION
 // so one constant bump covers both this cache AND the ordpool_stats migration
 // pairing -- see src/api/ordpool-parser-flag-version.ts for the rules.
 const ORDPOOL_BLOCK_SUMMARY_VERSION = ordpool_parser_flag_version_1.ORDPOOL_PARSER_FLAG_GENERATION;
 class Blocks {
+    visitorWork = new visitor_work_1.SharedVisitorWork(); // HACK -- Ordpool
     blocks = [];
     blockSummaries = [];
     currentBlockHeight = 0;
@@ -1567,7 +1569,7 @@ class Blocks {
         }
         // not already indexed
         const hash = await bitcoin_api_factory_1.default.$getBlockHash(height);
-        return this.$indexBlock(hash);
+        return this.visitorWork.run('block ' + hash, () => this.$indexBlock(hash)); // HACK -- Ordpool: visitors share it
     }
     /** @asyncUnsafe */
     async $handleReorgs(blockExtended, timer) {
@@ -1683,10 +1685,18 @@ class Blocks {
             return await bitcoin_api_factory_1.bitcoinCoreApi.$getBlock(hash);
         }
         // Bitcoin network, add our custom data on top
-        return await this.$indexBlock(hash);
+        return await this.visitorWork.run('block ' + hash, () => this.$indexBlock(hash)); // HACK -- Ordpool: visitors share it
+    }
+    /**
+     * HACK -- Ordpool: visitors who ask for the same block at the same time share one evaluation.
+     * @asyncUnsafe
+     */
+    async $getStrippedBlockTransactions(hash, skipMemoryCache = false, skipDBLookup = false, cpfpSummary, blockHeight) {
+        const read = () => this.$readStrippedBlockTransactions(hash, skipMemoryCache, skipDBLookup, cpfpSummary, blockHeight);
+        return skipMemoryCache || skipDBLookup || cpfpSummary ? read() : this.visitorWork.run('summary ' + hash, read);
     }
     /** @asyncUnsafe */
-    async $getStrippedBlockTransactions(hash, skipMemoryCache = false, skipDBLookup = false, cpfpSummary, blockHeight) {
+    async $readStrippedBlockTransactions(hash, skipMemoryCache = false, skipDBLookup = false, cpfpSummary, blockHeight) {
         if (skipMemoryCache === false) {
             // Check the memory cache
             const cachedSummary = this.getBlockSummaries().find((b) => b.id === hash);
@@ -1719,8 +1729,9 @@ class Blocks {
         let summary;
         let summaryVersion = 0;
         if (cpfpSummary && !common_1.Common.isLiquid()) {
-            // HACK -- Ordpool: async + Promise.all (getTransactionFlags now awaits parser)
-            const classifiedTxs = await Promise.all(cpfpSummary.transactions.map(async (tx) => {
+            // HACK -- Ordpool: async, one after another (see Common.classifyTransactions)
+            const classifiedTxs = [];
+            for (const tx of cpfpSummary.transactions) {
                 let flags = '0';
                 try {
                     flags = await common_1.Common.getTransactionFlags(tx, height);
@@ -1728,7 +1739,7 @@ class Blocks {
                 catch (e) {
                     logger_1.default.warn('Failed to classify transaction: ' + (e instanceof Error ? e.message : e));
                 }
-                return {
+                classifiedTxs.push({
                     txid: tx.txid,
                     time: tx.firstSeen,
                     fee: tx.fee || 0,
@@ -1736,8 +1747,8 @@ class Blocks {
                     value: Math.round(tx.vout.reduce((acc, vout) => acc + (vout.value ? vout.value : 0), 0)),
                     rate: tx.effectiveFeePerVsize,
                     flags: flags,
-                };
-            }));
+                });
+            }
             summary = {
                 id: hash,
                 transactions: classifiedTxs,
@@ -1790,6 +1801,9 @@ class Blocks {
             return returnBlocks;
         }
         for (let i = 0; i < limit && currentHeight >= 0; i++) {
+            if ((0, visitor_work_1.visitorHasLeft)()) {
+                break;
+            } // HACK -- Ordpool
             let block = this.getBlocks().find((b) => b.height === currentHeight);
             if (block) {
                 // Using the memory cache (find by height)
@@ -1817,6 +1831,9 @@ class Blocks {
         }
         const blocks = [];
         while (fromHeight <= toHeight) {
+            if ((0, visitor_work_1.visitorHasLeft)()) {
+                break;
+            } // HACK -- Ordpool
             const block = await this.$indexBlockByHeight(fromHeight); // early returns the block from database
             // Cleanup fields before sending the response
             const cleanBlock = {
