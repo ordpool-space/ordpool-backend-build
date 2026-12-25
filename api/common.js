@@ -529,12 +529,13 @@ class Common {
             isNotTaproot = true;
         }
         // p2wsh could be almost anything, but ends with a script which
-        // probably doesn't match a valid taproot control block length (32 + 33m)
+        // probably doesn't match a valid taproot control block length (33 + 32m)
         if (!isNotTaproot
             && vin.witness.length >= 2) {
             const hasAnnex = vin.witness[vin.witness.length - 1].startsWith('50');
             const controlBlock = vin.witness[vin.witness.length - (hasAnnex ? 2 : 1)];
-            if ((controlBlock.length - 66) % 64 === 0) {
+            // HACK -- Ordpool: BIP 341, any other length is no control block
+            if ((controlBlock.length - 66) % 64 !== 0) {
                 isNotTaproot = true;
             }
         }
@@ -544,7 +545,7 @@ class Common {
         //  3) control block (length 33 + 32m)
         if (!isTaproot
             && vin.witness.length >= 3
-            && vin.witness[0].length === 128 || vin.witness[0].length === 130
+            && (vin.witness[0].length === 128 || vin.witness[0].length === 130) // HACK -- Ordpool: both lengths need the three items
             && (vin.witness[2].length - 66) % 64 === 0) {
             isTaproot = true;
         }
@@ -681,7 +682,7 @@ class Common {
             if (vin.prevout?.scriptpubkey_type === 'v1_p2tr') {
                 flags |= this.setSchnorrSighashFlags(flags, vin.witness);
             }
-            else if (vin.witness) {
+            else if (vin.witness?.length) { // HACK -- Ordpool: Core's transactions carry an empty list where esplora has no field
                 flags |= this.setSegwitSighashFlags(flags, vin.witness);
             }
             else if (vin.scriptsig?.length) {
