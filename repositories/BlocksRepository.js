@@ -44,6 +44,7 @@ const blocks_1 = __importDefault(require("../api/blocks"));
 const bitcoin_script_1 = require("../utils/bitcoin-script");
 const pools_updater_1 = __importDefault(require("../tasks/pools-updater"));
 const OrdpoolBlocksRepository_1 = __importStar(require("../repositories/OrdpoolBlocksRepository"));
+const ordpool_parser_flag_version_1 = require("../api/ordpool-parser-flag-version"); // HACK -- Ordpool
 const loop_yielder_1 = require("../api/_ordpool/loop-yielder"); // HACK -- Ordpool: chunked loops in the hourly indexer
 const BLOCK_DB_FIELDS = `
   blocks.index_version AS indexVersion,
@@ -1318,7 +1319,9 @@ class BlocksRepository {
                     summary = blocks.summarizeBlockTransactions(dbBlk.id, dbBlk.height, txs);
                     */
                     summary = await blocks_1.default.$summarizeBlockWithPackageRates(dbBlk.id, dbBlk.height, dbBlk.stale);
-                    summaryVersion = 1;
+                    // HACK -- Ordpool: the version says which flags the row carries, and they are ours here too.
+                    // summaryVersion = 1;
+                    summaryVersion = ordpool_parser_flag_version_1.ORDPOOL_PARSER_FLAG_GENERATION;
                 }
                 else {
                     // Call Core RPC
