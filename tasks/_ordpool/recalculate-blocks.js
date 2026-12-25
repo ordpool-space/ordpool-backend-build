@@ -45,7 +45,8 @@ exports.readOptions = void 0;
  *
  *   MODE          dry-run computes, writes and compares inside a transaction and
  *                 rolls it back; write commits it
- *   KIND          statistics | flags, never both in one run
+ *   KIND          statistics | flags, never both in one run; flags-undo takes back
+ *                 what a run of flags wrote
  *   START, END    a range of heights, both ends included
  *   HEIGHTS_FILE  heights, one per line; a height that is also in the range is
  *                 computed once and counts as one of the list
@@ -54,6 +55,8 @@ exports.readOptions = void 0;
  *                 a time of day, Berlin time, in which no block is started; it
  *                 may go past midnight
  *   MIN_FREE_GB   the run stops when DISK_PATH has less free space than this
+ *   FLAG_LOG      required for flags with MODE=write, which appends every block it
+ *                 changes, and for flags-undo, which reads it; refused elsewhere
  *
  * Only the blocks of the range and the list are touched. A block that already
  * has the target version is left out, so the same command continues a run that
@@ -75,7 +78,7 @@ const ordpool_parser_1 = require("ordpool-parser");
 const bitcoin_client_1 = __importDefault(require("../../api/bitcoin/bitcoin-client"));
 const config_1 = __importDefault(require("../../config"));
 const recalculation_1 = require("./recalculation");
-const USAGE = 'MODE=dry-run|write KIND=statistics|flags [START=n END=n] [HEIGHTS_FILE=path] PAUSE_MS=n PAUSE_FROM=hh:mm PAUSE_TO=hh:mm MIN_FREE_GB=n DISK_PATH=path node tasks/_ordpool/recalculate-blocks.js';
+const USAGE = 'MODE=dry-run|write KIND=statistics|flags|flags-undo [FLAG_LOG=path] [START=n END=n] [HEIGHTS_FILE=path] PAUSE_MS=n PAUSE_FROM=hh:mm PAUSE_TO=hh:mm MIN_FREE_GB=n DISK_PATH=path node tasks/_ordpool/recalculate-blocks.js';
 /** Every setting is required and none is defaulted, except that either the range or the list may be absent. */
 function readOptions(env, readFile, firstHeight) {
     const whole = (name, text) => {
@@ -87,8 +90,15 @@ function readOptions(env, readFile, firstHeight) {
     if (env.MODE !== 'dry-run' && env.MODE !== 'write') {
         throw new Error(`MODE is neither dry-run nor write: ${env.MODE}`);
     }
-    if (env.KIND !== 'statistics' && env.KIND !== 'flags') {
-        throw new Error(`KIND is neither statistics nor flags: ${env.KIND}`);
+    if (env.KIND !== 'statistics' && env.KIND !== 'flags' && env.KIND !== 'flags-undo') {
+        throw new Error(`KIND is neither statistics nor flags nor flags-undo: ${env.KIND}`);
+    }
+    const logs = env.KIND === 'flags-undo' || (env.KIND === 'flags' && env.MODE === 'write');
+    if (logs && !env.FLAG_LOG) {
+        throw new Error('FLAG_LOG is missing');
+    }
+    if (!logs && env.FLAG_LOG !== undefined) {
+        throw new Error(`KIND=${env.KIND} MODE=${env.MODE} keeps no log, FLAG_LOG has no meaning`);
     }
     const time = (name, text) => {
         if (!text || !/^([01]\d|2[0-3]):[0-5]\d$/.test(text)) {
@@ -132,14 +142,17 @@ function readOptions(env, readFile, firstHeight) {
         dailyPause,
         minFreeBytes: whole('MIN_FREE_GB', env.MIN_FREE_GB) * 1e9,
         diskPath: env.DISK_PATH,
+        flagLog: env.FLAG_LOG ?? null,
     };
 }
 exports.readOptions = readOptions;
 /* eslint-disable no-console */
 async function main() {
     let options;
+    let flagLog;
     try {
         options = readOptions(process.env, (path) => fs.readFileSync(path, 'utf8'), (0, ordpool_parser_1.getFirstInscriptionHeight)(config_1.default.MEMPOOL.NETWORK));
+        flagLog = await (0, recalculation_1.openFlagLog)(options);
     }
     catch (e) {
         console.error(`${e instanceof Error ? e.message : e}\nUsage: ${USAGE}`);
@@ -157,6 +170,7 @@ async function main() {
         newestBlock: async () => { const { bestblockhash, blocks } = await bitcoin_client_1.default.getBlockchainInfo(); return { hash: bestblockhash, height: blocks }; },
         freeBytes: async (path) => { const { bavail, bsize } = await fs.promises.statfs(path); return bavail * bsize; },
         now: () => new Date(),
+        flagLog,
         log: (line) => console.log(`recalculation: ${line}`),
     }, stop.signal);
     try {

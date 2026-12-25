@@ -26,14 +26,24 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.Recalculation = exports.isPaused = exports.WaitClock = exports.TARGET_VERSION = void 0;
+exports.Recalculation = exports.isPaused = exports.WaitClock = exports.TARGET_VERSION = exports.openFlagLog = void 0;
 const ordpool_parser_1 = require("ordpool-parser");
+const path = __importStar(require("path"));
 const ordpool_stats_daily_1 = require("../../api/explorer/_ordpool/ordpool-stats-daily");
 const ordpool_ots_txid_set_1 = __importDefault(require("../../api/ordpool-ots-txid-set"));
 const ordpool_parser_flag_version_1 = require("../../api/ordpool-parser-flag-version");
 const config_1 = __importDefault(require("../../config"));
 const database_1 = __importDefault(require("../../database"));
 const OrdpoolBlocksRepository_1 = __importStar(require("../../repositories/OrdpoolBlocksRepository"));
+const flag_log_1 = require("./flag-log");
+/** Opens the log the options name, before anything else is read. */
+async function openFlagLog({ kind, flagLog }) {
+    if (flagLog === null) {
+        return null;
+    }
+    return kind === 'flags-undo' ? flag_log_1.FlagLogReader.open(flagLog) : flag_log_1.FlagLogWriter.open(flagLog);
+}
+exports.openFlagLog = openFlagLog;
 /** The version a block has once it is recalculated; one place per kind. */
 exports.TARGET_VERSION = {
     statistics: () => ordpool_parser_1.DigitalArtifactAnalyserService.version,
@@ -146,17 +156,22 @@ function storedValue(column, stats) {
  * - the statistics read back are not the ones that were computed,
  * - the CAT-21 mints of the block would change,
  * - a stored summary does not hold exactly the transactions of the block,
+ * - the old text of a summary could not be restored from the log to the
+ *   character, or its line did not reach the disk,
+ * - `flags-undo` finds a summary that neither the run nor the backend wrote,
  * - a daily row does not agree with its blocks,
  * - the backend gave up on a block (ordpool_stats_skipped grew),
  * - the backend has not stored a new block after 30 minutes, the daily pause
  *   not counted,
- * - the free disk space falls below the limit.
+ * - the free disk space falls below the limit, also where the log lies.
  */
 class Recalculation {
     options;
     sources;
     stop;
     connection;
+    loggedBlocks = new Map();
+    undone = { restored: 0, skipped: 0, rebuilt: 0, missing: 0 };
     firstHeight = (0, ordpool_parser_1.getFirstInscriptionHeight)(config_1.default.MEMPOOL.NETWORK);
     constructor(options, sources, stop) {
         this.options = options;
@@ -178,22 +193,10 @@ class Recalculation {
         }
     }
     async runLocked() {
-        const { kind, write, heights, listed, pauseMs, dailyPause, minFreeBytes, diskPath } = this.options;
+        const { kind, write, listed, pauseMs, dailyPause, minFreeBytes, diskPath, flagLog } = this.options;
         const { log } = this.sources;
-        const target = exports.TARGET_VERSION[kind]();
-        await this.proveParser();
-        if (kind === 'flags') {
-            await ordpool_ots_txid_set_1.default.bootstrap();
-        }
-        const blocks = await this.selectBlocks();
-        const open = blocks.filter((b) => b.version !== null && b.version < target && (kind === 'statistics' || b.version >= ordpool_parser_flag_version_1.ORDPOOL_PARSER_FLAG_GENERATION));
-        const done = blocks.filter((b) => b.version !== null && b.version >= target);
-        const known = new Set([...open, ...done]);
-        const left = blocks.filter((b) => !known.has(b));
-        log(`${write ? 'write' : 'dry run'}, ${kind}, target version ${target}: ${heights.length} heights, ${open.length} to do, ${done.length} already done, ${left.length} left to the backend, pause ${pauseMs} ms and from ${dailyPause.from} to ${dailyPause.to}, at least ${minFreeBytes / 1e9} GB free on ${diskPath}`);
-        if (left.length) {
-            log(`left to the backend, nothing current is stored: ${left.map((b) => b.height).join(' ')}`);
-        }
+        const settings = `pause ${pauseMs} ms and from ${dailyPause.from} to ${dailyPause.to}, at least ${minFreeBytes / 1e9} GB free on ${diskPath}`;
+        const open = kind === 'flags-undo' ? await this.openLoggedBlocks(settings) : await this.openBlocks(kind, settings);
         const skippedBefore = await this.skippedCount();
         const totals = { list: { blocks: 0, ms: 0 }, range: { blocks: 0, ms: 0 } };
         const started = Date.now();
@@ -205,9 +208,11 @@ class Recalculation {
                 log(`stopped, ${summary()}`);
                 return 'stopped';
             }
-            const free = await this.sources.freeBytes(diskPath);
-            if (free < minFreeBytes) {
-                throw new Error(`only ${(free / 1e9).toFixed(1)} GB free on ${diskPath}, ${summary()}`);
+            for (const place of write && kind === 'flags' && flagLog ? [diskPath, path.dirname(flagLog)] : [diskPath]) {
+                const free = await this.sources.freeBytes(place);
+                if (free < minFreeBytes) {
+                    throw new Error(`only ${(free / 1e9).toFixed(1)} GB free on ${place}, ${summary()}`);
+                }
             }
             if (await this.skippedCount() > skippedBefore) {
                 throw new Error(`the backend gave up on a block, see ordpool_stats_skipped, ${summary()}`);
@@ -215,7 +220,9 @@ class Recalculation {
             const t0 = Date.now();
             let result;
             try {
-                result = kind === 'statistics' ? await this.recalculateStatistics(block) : await this.recalculateFlags(block);
+                result = kind === 'statistics' ? await this.recalculateStatistics(block)
+                    : kind === 'flags' ? await this.recalculateFlags(block)
+                        : await this.undoFlags(block);
             }
             catch (e) {
                 throw new Error(`block ${block.height} ${block.hash}: ${e instanceof Error ? e.message : e}. ${summary()}`);
@@ -236,8 +243,60 @@ class Recalculation {
             log(`stopped, ${summary()}`);
             return 'stopped';
         }
+        if (kind === 'flags-undo') {
+            const { restored, skipped, rebuilt, missing } = this.undone;
+            log(`${restored} restored, ${skipped} skipped, ${rebuilt} built anew by the backend, ${missing} without a row`);
+        }
         log(`complete, ${summary()}`);
         return 'complete';
+    }
+    /** The blocks to recalculate: those whose stored version is below the target. */
+    async openBlocks(kind, settings) {
+        const { write, heights } = this.options;
+        const target = exports.TARGET_VERSION[kind]();
+        await this.proveParser();
+        if (kind === 'flags') {
+            await ordpool_ots_txid_set_1.default.bootstrap();
+            if (write) {
+                await this.logWriter().markCut();
+            }
+        }
+        const blocks = await this.selectBlocks();
+        const open = blocks.filter((b) => b.version !== null && b.version < target && (kind === 'statistics' || b.version >= ordpool_parser_flag_version_1.ORDPOOL_PARSER_FLAG_GENERATION));
+        const done = blocks.filter((b) => b.version !== null && b.version >= target);
+        const known = new Set([...open, ...done]);
+        const left = blocks.filter((b) => !known.has(b));
+        this.sources.log(`${write ? 'write' : 'dry run'}, ${kind}, target version ${target}: ${heights.length} heights, ${open.length} to do, ${done.length} already done, ${left.length} left to the backend, ${settings}`);
+        if (left.length) {
+            this.sources.log(`left to the backend, nothing current is stored: ${left.map((b) => b.height).join(' ')}`);
+        }
+        return open;
+    }
+    /**
+     * The blocks of the log at the wanted heights. The hash counts, not the chain:
+     * a block that has left the best chain since is taken back as well.
+     */
+    async openLoggedBlocks(settings) {
+        const { write, heights } = this.options;
+        this.loggedBlocks = await this.logReader().blocks();
+        const wanted = new Set(heights);
+        const open = [...this.loggedBlocks.values()].map(([{ hash, height }]) => ({ hash, height, version: null }))
+            .filter((b) => wanted.has(b.height)).sort((a, b) => a.height - b.height);
+        const logged = new Set(open.map((b) => b.height));
+        this.sources.log(`${write ? 'write' : 'dry run'}, flags-undo: ${heights.length} heights, ${open.length} blocks of them in the log, ${heights.length - logged.size} heights not in it, ${settings}`);
+        return open;
+    }
+    logWriter() {
+        if (!(this.sources.flagLog instanceof flag_log_1.FlagLogWriter)) {
+            throw new Error('no log to write the flags to');
+        }
+        return this.sources.flagLog;
+    }
+    logReader() {
+        if (!(this.sources.flagLog instanceof flag_log_1.FlagLogReader)) {
+            throw new Error('no log to read the flags from');
+        }
+        return this.sources.flagLog;
     }
     /** The running code has to contain the parser whose numbers were approved. */
     async proveParser() {
@@ -398,10 +457,12 @@ class Recalculation {
     /**
      * Replaces only the ordpool bits of each stored transaction. Fee rate, time
      * and mempool's own flags stay as they are stored. The row is locked from the
-     * read to the write, so nothing the backend stores in between is lost.
+     * read to the write, so nothing the backend stores in between is lost. The
+     * log has the block on disk before it is committed, so every block of the new
+     * version is in the log.
      */
     async recalculateFlags(block) {
-        const { hash } = block;
+        const { hash, height } = block;
         const transactions = await this.readBlock(block);
         if (!transactions) {
             return null;
@@ -416,21 +477,19 @@ class Recalculation {
                 return 'left alone, it was written in the meantime';
             }
             const stored = JSON.parse(row.transactions);
-            if (JSON.stringify(stored) !== row.transactions) {
-                throw new Error('the stored summary would not be written back unchanged');
-            }
             const txids = new Set(stored.map((tx) => tx.txid));
             if (stored.length !== transactions.length || txids.size !== flags.size || [...txids].some((txid) => !flags.has(txid))) {
                 throw new Error(`the stored summary holds ${stored.length} transactions, not the ${transactions.length} of the block`);
             }
-            let changed = 0;
+            const changes = [];
             for (const tx of stored) {
                 const old = BigInt(tx.flags);
                 const ots = old & ordpool_parser_1.OrdpoolTransactionFlags.ordpool_ots || (ordpool_ots_txid_set_1.default.has(tx.txid) ? ordpool_parser_1.OrdpoolTransactionFlags.ordpool_ots : 0n);
                 const next = old & ~ORDPOOL_BITS | flags.get(tx.txid) | ots;
                 if (next !== old) {
+                    const flagsBefore = tx.flags;
                     tx.flags = next.toString();
-                    changed++;
+                    changes.push([tx.txid, flagsBefore, tx.flags]);
                 }
             }
             const text = JSON.stringify(stored);
@@ -439,8 +498,52 @@ class Recalculation {
             if (after.transactions !== text || after.version !== ordpool_parser_flag_version_1.RECALCULATED_FLAG_GENERATION) {
                 throw new Error('the summary reads back differently');
             }
-            return `version ${row.version} -> ${after.version}, ${stored.length} txs, ${changed} with other flags`;
+            if ((0, flag_log_1.undoChanges)(text, changes) !== row.transactions) {
+                throw new Error('the stored summary could not be restored to the character');
+            }
+            if (this.options.write) {
+                await this.logWriter().append({ height, hash, from: row.version, to: after.version, before: (0, flag_log_1.sha256)(row.transactions), after: (0, flag_log_1.sha256)(text), changes });
+            }
+            return `version ${row.version} -> ${after.version}, ${stored.length} txs, ${changes.length} with other flags`;
         });
+    }
+    /**
+     * Puts back what the log says a block held before. The first case that fits
+     * decides; a summary that fits none of them was written by someone else.
+     */
+    async undoFlags({ hash }) {
+        const entries = this.loggedBlocks.get(hash) ?? [];
+        const [count, result] = await this.transaction(async (query) => {
+            const [row] = await query('SELECT transactions, version FROM blocks_summaries WHERE id = ? FOR UPDATE', [hash]);
+            if (!row) {
+                return ['missing', `${hash} has no row any more`];
+            }
+            const stored = (0, flag_log_1.sha256)(row.transactions);
+            // A block can be logged several times, the last line is the one that was committed.
+            const written = entries.filter((e) => e.to === row.version && e.after === stored).at(-1);
+            if (written) {
+                const changes = await this.logReader().changes(written);
+                const text = (0, flag_log_1.undoChanges)(row.transactions, changes);
+                if ((0, flag_log_1.sha256)(text) !== written.before) {
+                    throw new Error('the restored summary is not the one that was logged');
+                }
+                await query('UPDATE blocks_summaries SET transactions = ?, version = ? WHERE id = ?', [text, written.from, hash]);
+                const [after] = await query('SELECT transactions, version FROM blocks_summaries WHERE id = ?', [hash]);
+                if (after.transactions !== text || after.version !== written.from) {
+                    throw new Error('the summary reads back differently');
+                }
+                return ['restored', `version ${row.version} -> ${written.from}, ${changes.length} with their old flags`];
+            }
+            if (entries.some((e) => e.from === row.version && e.before === stored)) {
+                return ['skipped', 'skipped, it is as it was before the run'];
+            }
+            if (entries.some((e) => e.from === row.version)) {
+                return ['rebuilt', `skipped, the backend built ${hash} anew`];
+            }
+            throw new Error(`the summary has version ${row.version} and a text the log does not know`);
+        });
+        this.undone[count]++;
+        return result;
     }
     /** A block can leave the best chain while it is computed. The shared lock keeps it as it is until the commit. */
     async isInBestChain(query, hash) {
