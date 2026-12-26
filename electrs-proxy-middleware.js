@@ -26,7 +26,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.createElectrsProxyMiddleware = exports.upstreamHeaders = exports.broadcastLogObserver = exports.broadcastEndpointOf = exports.electrsQuery = exports.publicQuery = exports.hasRbitcoinOnlyQuery = exports.PAGING_NEEDS_RBITCOIN = exports.isPublicEsploraRoute = exports.MAX_PROXIED_BODY_BYTES = exports.applyTxCacheHeader = exports.TX_CACHE_CONTROL = exports.applyImmutableBlockCacheHeader = exports.isImmutableEsploraBlockPath = void 0;
+exports.createElectrsProxyMiddleware = exports.upstreamHeaders = exports.broadcastLogObserver = exports.isTxHexListBody = exports.txHexOf = exports.broadcastEndpointOf = exports.electrsQuery = exports.publicQuery = exports.hasRbitcoinOnlyQuery = exports.PAGING_NEEDS_RBITCOIN = exports.isPublicEsploraRoute = exports.MAX_PROXIED_BODY_BYTES = exports.applyTxCacheHeader = exports.TX_CACHE_CONTROL = exports.applyImmutableBlockCacheHeader = exports.isImmutableEsploraBlockPath = void 0;
 const http = __importStar(require("http"));
 const sh_creates_fallback_1 = require("./api/_ordpool/sh-creates-fallback");
 const logger_1 = __importDefault(require("./logger"));
@@ -307,6 +307,46 @@ function broadcastEndpointOf(method, reqPath) {
     return null;
 }
 exports.broadcastEndpointOf = broadcastEndpointOf;
+const NOT_HEX = /[^0-9a-fA-F]/;
+function txBodyKind(method, reqPath) {
+    if (method !== 'POST') {
+        return null;
+    }
+    if (reqPath === '/tx') {
+        return 'one';
+    }
+    return reqPath === '/txs/test' || reqPath === '/txs/package' ? 'list' : null;
+}
+function isTxHex(s) {
+    return s.length > 0 && s.length % 2 === 0 && !NOT_HEX.test(s);
+}
+/** The hex of the one transaction a `POST /tx` body carries, without surrounding whitespace and double quotes, or null. */
+function txHexOf(body) {
+    const text = body.trim();
+    let start = 0;
+    let end = text.length;
+    while (start < end && text[start] === '"') {
+        start++;
+    }
+    while (end > start && text[end - 1] === '"') {
+        end--;
+    }
+    const hex = text.slice(start, end);
+    return isTxHex(hex) ? hex : null;
+}
+exports.txHexOf = txHexOf;
+/** Whether a `POST /txs/test` or `POST /txs/package` body is a JSON array of transactions in hex. The count is the server's to judge. */
+function isTxHexListBody(body) {
+    let list;
+    try {
+        list = JSON.parse(body);
+    }
+    catch {
+        return false;
+    }
+    return Array.isArray(list) && list.every((tx) => typeof tx === 'string' && isTxHex(tx));
+}
+exports.isTxHexListBody = isTxHexListBody;
 /** Records what electrs accepted, when the backend has a database. */
 function broadcastLogObserver(electrsBaseUrl) {
     const deps = (0, ordpool_broadcast_log_1.broadcastLogDeps)(electrsBaseUrl);
@@ -452,6 +492,17 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                 }
             }
         });
+        const answerTimeout = () => {
+            if (res.headersSent) {
+                res.destroy();
+                return;
+            }
+            // 503 with Retry-After, not 504: Cloudflare replaces an origin 504
+            // (and 502) with its own page without our CORS headers, and the
+            // browser then sees a CORS failure; an origin 503 reaches it whole.
+            res.setHeader('Retry-After', String(limits.retryAfterS));
+            res.status(503).type('text/plain').send('upstream timeout');
+        };
         // The deadline is an idle timeout: it runs from the upstream request and
         // starts again with every sign of life on that exchange (the upstream's
         // headers, each body chunk either way), so a slow but streaming answer is
@@ -472,16 +523,7 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                     timer = null;
                     timedOut = true;
                     r.destroy(new Error(`upstream timeout after ${upstreamTimeoutMs} ms`));
-                    if (!res.headersSent) {
-                        // 503 with Retry-After, not 504: Cloudflare replaces an origin 504
-                        // (and 502) with its own page without our CORS headers, and the
-                        // browser then sees a CORS failure; an origin 503 reaches it whole.
-                        res.setHeader('Retry-After', String(limits.retryAfterS));
-                        res.status(503).type('text/plain').send('upstream timeout');
-                    }
-                    else {
-                        res.destroy();
-                    }
+                    answerTimeout();
                 }, upstreamTimeoutMs);
             };
             arm();
@@ -511,7 +553,13 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                 return;
             }
             release = granted;
-            guarded(forward);
+            const kind = txBodyKind(req.method, req.path);
+            if (kind) {
+                checkThenForward(kind);
+            }
+            else {
+                guarded(() => forward());
+            }
         });
         // Node throws synchronously for a message it cannot build. That ends this
         // one exchange with a 502 and nothing else.
@@ -535,7 +583,67 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                 }
             }
         };
-        const forward = () => {
+        // HACK -- Ordpool: reads a transaction body whole and checks it before the
+        // upstream request begins. The slot is held meanwhile, so a client that
+        // stops sending is cut off by the same idle deadline as an upstream.
+        const checkThenForward = (kind) => {
+            const chunks = [];
+            let received = 0;
+            let done = false;
+            let timer;
+            const finish = () => {
+                done = true;
+                clearTimeout(timer);
+                chunks.length = 0;
+            };
+            const arm = () => {
+                clearTimeout(timer);
+                timer = setTimeout(() => {
+                    finish();
+                    answerTimeout();
+                    req.resume();
+                }, upstreamTimeoutMs);
+            };
+            arm();
+            res.on('close', finish);
+            req.on('data', (chunk) => {
+                if (done) {
+                    return;
+                }
+                received += chunk.length;
+                if (received > exports.MAX_PROXIED_BODY_BYTES) {
+                    finish();
+                    res.status(413).end();
+                    return;
+                }
+                chunks.push(chunk);
+                arm();
+            });
+            req.on('end', () => {
+                if (done) {
+                    return;
+                }
+                const body = Buffer.concat(chunks);
+                finish();
+                const text = body.toString('utf8');
+                if (kind === 'one') {
+                    const hex = txHexOf(text);
+                    if (hex === null) {
+                        res.status(400).type('text/plain').send('expected a transaction in hex');
+                        return;
+                    }
+                    guarded(() => forward(Buffer.from(hex)));
+                    return;
+                }
+                if (!isTxHexListBody(text)) {
+                    res.status(400).type('text/plain').send('expected a JSON array of transactions in hex');
+                    return;
+                }
+                guarded(() => forward(body));
+            });
+        };
+        /** `body`: what is sent on when the request body has been read already; otherwise it is streamed. */
+        const forward = (body) => {
             const injectOtsCommit = req.method === 'GET' && TX_DETAIL_PATH.test(req.path);
             const broadcastEndpoint = broadcastEndpointOf(req.method, req.path);
             const origin = typeof req.headers.origin === 'string' ? req.headers.origin : undefined;
@@ -548,6 +656,12 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
             // answer a different page in a different order with 200, so the refusal
             // reaches the client instead.
             const shFallback = socketPath !== null && fallbackUpstream !== null && req.method === 'GET' && (0, sh_creates_fallback_1.isAddressRoute)(req.path) && !hasRbitcoinOnlyQuery(req.url);
+            const headers = upstreamHeaders(req.headers, hostHeader, broadcastEndpoint !== null || shFallback || injectOtsCommit);
+            if (body) {
+                // The client's framing describes the body it sent, not this one.
+                delete headers['transfer-encoding'];
+                headers['content-length'] = String(body.length);
+            }
             const proxyReq = watch(http.request({
                 ...upstream,
                 path: upstreamPath,
@@ -555,7 +669,7 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                 // A broadcast answer is read by the broadcast log, a refusal is read
                 // for its reason, and a tx detail is read for isOtsCommit and its
                 // confirmation (Cache-Control), so all three are asked for uncompressed.
-                headers: upstreamHeaders(req.headers, hostHeader, broadcastEndpoint !== null || shFallback || injectOtsCommit),
+                headers,
             }, (electrsRes) => {
                 applyImmutableBlockCacheHeader(req.path, electrsRes);
                 if (req.method === 'GET') {
@@ -687,6 +801,11 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                     res.status(502).send('electrs proxy error');
                 }
             });
+            if (body) {
+                proxyReq.write(body);
+                proxyReq.end();
+                return;
+            }
             // Counted while streaming, because a chunked body declares no length.
             let received = 0;
             req.on('data', (chunk) => {
