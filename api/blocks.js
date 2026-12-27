@@ -73,6 +73,7 @@ const database_1 = __importDefault(require("../database"));
 const file_read_1 = require("../utils/file-read");
 const FlagValueRepository_1 = __importStar(require("../repositories/FlagValueRepository"));
 const ordpool_parser_flag_version_1 = require("./ordpool-parser-flag-version");
+const average_fee_rate_1 = require("./_ordpool/average-fee-rate"); // HACK -- Ordpool
 const loop_yielder_1 = require("./_ordpool/loop-yielder"); // HACK -- Ordpool: chunked loops in the hourly indexer
 const visitor_work_1 = require("./_ordpool/visitor-work"); // HACK -- Ordpool
 // HACK -- Ordpool: min summary version that carries ordpool flags. Older
@@ -315,7 +316,9 @@ class Blocks {
             extras.feeRange = feeStats.feeRange;
             extras.totalFees = stats.totalfee;
             extras.avgFee = stats.avgfee;
-            extras.avgFeeRate = stats.avgfeerate;
+            // HACK -- Ordpool: with its decimals, Bitcoin Core answers whole sat/vB
+            // extras.avgFeeRate = stats.avgfeerate;
+            extras.avgFeeRate = (0, average_fee_rate_1.averageFeeRate)(stats.totalfee, block.weight);
             extras.utxoSetChange = stats.utxo_increase;
             extras.avgTxSize = Math.round(stats.total_size / stats.txs * 100) * 0.01;
             extras.totalInputs = stats.ins;

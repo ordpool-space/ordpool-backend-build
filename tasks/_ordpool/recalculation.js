@@ -26,7 +26,7 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.Recalculation = exports.isPaused = exports.WaitClock = exports.TARGET_VERSION = exports.openFlagLog = void 0;
+exports.Recalculation = exports.WaitClock = exports.TARGET_VERSION = exports.openFlagLog = void 0;
 const ordpool_parser_1 = require("ordpool-parser");
 const path = __importStar(require("path"));
 const ordpool_stats_daily_1 = require("../../api/explorer/_ordpool/ordpool-stats-daily");
@@ -35,6 +35,7 @@ const ordpool_parser_flag_version_1 = require("../../api/ordpool-parser-flag-ver
 const config_1 = __importDefault(require("../../config"));
 const database_1 = __importDefault(require("../../database"));
 const OrdpoolBlocksRepository_1 = __importStar(require("../../repositories/OrdpoolBlocksRepository"));
+const manual_run_1 = require("./manual-run");
 const flag_log_1 = require("./flag-log");
 /** Opens the log the options name, before anything else is read. */
 async function openFlagLog({ kind, flagLog }) {
@@ -91,12 +92,6 @@ class WaitClock {
     }
 }
 exports.WaitClock = WaitClock;
-/** A pause whose end is the earlier time of day goes past midnight. */
-function isPaused({ from, to }, now) {
-    const time = new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Berlin', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(now);
-    return from < to ? time >= from && time < to : time >= from || time < to;
-}
-exports.isPaused = isPaused;
 /**
  * Transaction 8114d009... of block 804714 without what the parser does not
  * read. Its Counterparty message sits in the input script, which a parser that
@@ -344,7 +339,7 @@ class Recalculation {
             if (this.stop.aborted) {
                 return false;
             }
-            if (isPaused(this.options.dailyPause, this.sources.now())) {
+            if ((0, manual_run_1.isPaused)(this.options.dailyPause, this.sources.now())) {
                 clock.interrupt();
                 announce(`the end of the daily pause at ${this.options.dailyPause.to}`);
             }

@@ -77,6 +77,7 @@ const fs = __importStar(require("fs"));
 const ordpool_parser_1 = require("ordpool-parser");
 const bitcoin_client_1 = __importDefault(require("../../api/bitcoin/bitcoin-client"));
 const config_1 = __importDefault(require("../../config"));
+const manual_run_1 = require("./manual-run");
 const recalculation_1 = require("./recalculation");
 const USAGE = 'MODE=dry-run|write KIND=statistics|flags|flags-undo [FLAG_LOG=path] [START=n END=n] [HEIGHTS_FILE=path] PAUSE_MS=n PAUSE_FROM=hh:mm PAUSE_TO=hh:mm MIN_FREE_GB=n DISK_PATH=path node tasks/_ordpool/recalculate-blocks.js';
 /** Every setting is required and none is defaulted, except that either the range or the list may be absent. */
@@ -146,42 +147,21 @@ function readOptions(env, readFile, firstHeight) {
     };
 }
 exports.readOptions = readOptions;
-/* eslint-disable no-console */
-async function main() {
-    let options;
-    let flagLog;
-    try {
-        options = readOptions(process.env, (path) => fs.readFileSync(path, 'utf8'), (0, ordpool_parser_1.getFirstInscriptionHeight)(config_1.default.MEMPOOL.NETWORK));
-        flagLog = await (0, recalculation_1.openFlagLog)(options);
-    }
-    catch (e) {
-        console.error(`${e instanceof Error ? e.message : e}\nUsage: ${USAGE}`);
-        return 2;
-    }
-    const stop = new AbortController();
-    for (const signal of ['SIGTERM', 'SIGINT']) {
-        process.on(signal, () => {
-            console.log(`recalculation: ${signal}, stopping after the current block`);
-            stop.abort();
-        });
-    }
-    const recalculation = new recalculation_1.Recalculation(options, {
-        readBlock: (hash) => bitcoin_client_1.default.getBlock(hash, 2),
-        newestBlock: async () => { const { bestblockhash, blocks } = await bitcoin_client_1.default.getBlockchainInfo(); return { hash: bestblockhash, height: blocks }; },
-        freeBytes: async (path) => { const { bavail, bsize } = await fs.promises.statfs(path); return bavail * bsize; },
-        now: () => new Date(),
-        flagLog,
-        log: (line) => console.log(`recalculation: ${line}`),
-    }, stop.signal);
-    try {
-        return await recalculation.run() === 'complete' ? 0 : 3;
-    }
-    catch (e) {
-        console.error(`recalculation: HALTED: ${e instanceof Error ? e.message : e}`);
-        return 1;
-    }
-}
 if (require.main === module) {
-    // The pool may hold a connection that no longer answers, so the process does not wait for it to close.
-    main().then((code) => process.exit(code), (e) => { console.error(e); process.exit(1); });
+    (0, manual_run_1.startManually)({
+        name: 'recalculation',
+        usage: USAGE,
+        prepare: async () => {
+            const options = readOptions(process.env, (path) => fs.readFileSync(path, 'utf8'), (0, ordpool_parser_1.getFirstInscriptionHeight)(config_1.default.MEMPOOL.NETWORK));
+            return { options, flagLog: await (0, recalculation_1.openFlagLog)(options) };
+        },
+        run: ({ options, flagLog }, stop, log) => new recalculation_1.Recalculation(options, {
+            readBlock: (hash) => bitcoin_client_1.default.getBlock(hash, 2),
+            newestBlock: async () => { const { bestblockhash, blocks } = await bitcoin_client_1.default.getBlockchainInfo(); return { hash: bestblockhash, height: blocks }; },
+            freeBytes: async (path) => { const { bavail, bsize } = await fs.promises.statfs(path); return bavail * bsize; },
+            now: () => new Date(),
+            flagLog,
+            log,
+        }, stop).run(),
+    });
 }
