@@ -27,8 +27,8 @@ exports.recalculateFeeRates = exports.isRounded = exports.readFeeRateOptions = v
  *                 may go past midnight
  *
  * All block data comes from the database, no block is read from a node. The median comes from
- * the stored summary of the block, through the function the backend uses for a
- * new block, the average from the fees and the weight in the row itself. Only
+ * the stored summary of the block and is the one the backend gives a new block,
+ * the average comes from the fees and the weight in the row itself. Only
  * median_fee and avg_fee_rate are written.
  *
  * A stored median is replaced only by the value it was rounded from, at most
@@ -42,7 +42,7 @@ exports.recalculateFeeRates = exports.isRounded = exports.readFeeRateOptions = v
  * Exit code: 0 complete, 1 stopped by an error, 2 wrong usage, 3 stopped by a signal.
  */
 const average_fee_rate_1 = require("../../api/_ordpool/average-fee-rate");
-const common_1 = require("../../api/common");
+const median_fee_rate_1 = require("../../api/_ordpool/median-fee-rate");
 const database_1 = __importDefault(require("../../database"));
 const manual_run_1 = require("./manual-run");
 const USAGE = 'MODE=dry-run|write START=n END=n PAUSE_MS=n PAUSE_FROM=hh:mm PAUSE_TO=hh:mm node tasks/_ordpool/recalculate-fee-rates.js';
@@ -121,9 +121,7 @@ async function recalculateFeeRates(options, sources, stop) {
             sources.log(`block ${height} ${hash}: ${summary.length} of ${row.tx_count} transactions in the summary, left as it is`);
             return 'withoutSummary';
         }
-        const { medianFee } = common_1.Common.calcEffectiveFeeStatistics(summary.map((tx) => ({
-            txid: tx.txid, weight: tx.vsize * 4, fee: tx.fee, effectiveFeePerVsize: tx.rate, acceleration: tx.acc,
-        })));
+        const medianFee = (0, median_fee_rate_1.medianFeeRate)(summary);
         const median = isRounded(row.median_fee, medianFee) ? medianFee : row.median_fee;
         const average = (0, average_fee_rate_1.averageFeeRate)(row.fees, row.weight);
         const kept = median !== medianFee;
