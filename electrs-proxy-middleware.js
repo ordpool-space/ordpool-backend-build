@@ -207,14 +207,21 @@ const QUERY_VALUE_SHAPES = new Map([
 ]);
 /** The 501 body for a paged history request while electrs is the upstream. */
 exports.PAGING_NEEDS_RBITCOIN = 'paging needs the rbitcoin upstream';
-/** Whether the public form of `url` carries a parameter only rbitcoin understands (`limit`, `order`, `offset`). */
+/** The history summary of an address or a script, with or without its cursor segment (`path` without its query). */
+const SUMMARY_PATH = /\/txs\/summary(\/|$)/;
+/**
+ * Whether the public form of `url` carries a parameter electrs would ignore
+ * and answer with other rows: `limit`, `order`, `offset`, and on /txs/summary
+ * an `after_txid` in the query. `electrsQuery` has moved a usable cursor into
+ * the path, so what is left there is empty, given twice or no txid.
+ */
 function hasRbitcoinOnlyQuery(url) {
     const q = url.indexOf('?');
     if (q === -1) {
         return false;
     }
     const params = new URLSearchParams(publicQuery(url).slice(q + 1));
-    return [...QUERY_VALUE_SHAPES.keys()].some((k) => params.has(k));
+    return [...QUERY_VALUE_SHAPES.keys()].some((k) => params.has(k)) || (params.has('after_txid') && SUMMARY_PATH.test(url.slice(0, q)));
 }
 exports.hasRbitcoinOnlyQuery = hasRbitcoinOnlyQuery;
 function isKeptQueryKey(params, key) {
@@ -251,7 +258,7 @@ function publicQuery(url) {
         params.delete(k);
     }
     // A well-formed `limit` above the route's maximum is lowered to it.
-    const maxLimit = /\/txs\/summary(\/|$)/.test(url.slice(0, q)) ? esplora_proxy_limits_1.MAX_SUMMARY_LIMIT : esplora_proxy_limits_1.MAX_HISTORY_LIMIT;
+    const maxLimit = SUMMARY_PATH.test(url.slice(0, q)) ? esplora_proxy_limits_1.MAX_SUMMARY_LIMIT : esplora_proxy_limits_1.MAX_HISTORY_LIMIT;
     const clamped = params.has('limit') && Number(params.get('limit')) > maxLimit;
     if (clamped) {
         params.set('limit', String(maxLimit));
@@ -264,26 +271,40 @@ function publicQuery(url) {
 }
 exports.publicQuery = publicQuery;
 /**
- * The query sent to electrs. electrs answers /txs/summary with up to
+ * The request sent to electrs. electrs answers /txs/summary with up to
  * --rest-default-max-address-summary-txs rows (5000, ordpool-electrs
  * src/config.rs) and ignores `limit`, so a summary `limit` of
  * MAX_SUMMARY_LIMIT (after publicQuery's clamp) asks for what electrs answers
- * without it and is dropped. Every other rbitcoin-only parameter stays, and
- * the proxy refuses it (501).
+ * without it and is dropped. The summary's cursor is a path segment for
+ * electrs (src/rest.rs, `last_seen_txid`): it ignores `after_txid` there and
+ * would answer the first page again, so the cursor moves into the path, if it
+ * is exactly one txid of 64 hex digits. Any other cursor and every other
+ * rbitcoin-only parameter stays, and electrs is not asked
+ * (`hasRbitcoinOnlyQuery`).
  */
 function electrsQuery(url) {
     const pub = publicQuery(url);
     const q = pub.indexOf('?');
-    if (q === -1 || !/\/txs\/summary(\/|$)/.test(pub.slice(0, q))) {
+    if (q === -1 || !SUMMARY_PATH.test(pub.slice(0, q))) {
         return pub;
     }
+    let path = pub.slice(0, q);
     const params = new URLSearchParams(pub.slice(q + 1));
-    if (params.get('limit') !== String(esplora_proxy_limits_1.MAX_SUMMARY_LIMIT)) {
+    const isFullLength = params.get('limit') === String(esplora_proxy_limits_1.MAX_SUMMARY_LIMIT);
+    const cursors = params.getAll('after_txid');
+    const isCursorMoved = path.endsWith('/summary') && cursors.length === 1 && new RegExp(`^${HEX64}$`).test(cursors[0]);
+    if (!isFullLength && !isCursorMoved) {
         return pub;
     }
-    params.delete('limit');
+    if (isFullLength) {
+        params.delete('limit');
+    }
+    if (isCursorMoved) {
+        path += `/${cursors[0]}`;
+        params.delete('after_txid');
+    }
     const rest = params.toString();
-    return rest ? `${pub.slice(0, q)}?${rest}` : pub.slice(0, q);
+    return rest ? `${path}?${rest}` : path;
 }
 exports.electrsQuery = electrsQuery;
 // HACK -- Ordpool: the broadcast log (api/_ordpool/ordpool-broadcast-log.ts).
@@ -652,10 +673,12 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
             // (`shCreatesFallbackUrl`), see `sh-creates-fallback.ts`. Only with a
             // socket and a fallback configured; electrs on TCP alone has no such
             // refusal, and without a fallback the 503 reaches the client. A request with
-            // `limit` or `order` is not sent there: electrs ignores both and would
-            // answer a different page in a different order with 200, so the refusal
-            // reaches the client instead.
-            const shFallback = socketPath !== null && fallbackUpstream !== null && req.method === 'GET' && (0, sh_creates_fallback_1.isAddressRoute)(req.path) && !hasRbitcoinOnlyQuery(req.url);
+            // `limit`, `order` or `offset`, or a summary cursor that is no txid, is not
+            // sent there: electrs ignores them and would answer a different page in a
+            // different order with 200, so the refusal reaches the client instead. The
+            // summary at its full length is the exception (electrsQuery): electrs
+            // answers it without the `limit`.
+            const shFallback = socketPath !== null && fallbackUpstream !== null && req.method === 'GET' && (0, sh_creates_fallback_1.isAddressRoute)(req.path) && !hasRbitcoinOnlyQuery(electrsQuery(req.url));
             const headers = upstreamHeaders(req.headers, hostHeader, broadcastEndpoint !== null || shFallback || injectOtsCommit);
             if (body) {
                 // The client's framing describes the body it sent, not this one.
@@ -692,7 +715,7 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                         }
                         guarded(() => watch(http.request({
                             ...fallbackUpstream,
-                            path: publicQuery(req.url),
+                            path: electrsQuery(req.url),
                             method: 'GET',
                             headers: upstreamHeaders(req.headers, `${fallbackHost?.hostname}:${fallbackHost?.port || '80'}`, false),
                         }, (fallbackRes) => {

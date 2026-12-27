@@ -23,10 +23,14 @@ var __importStar = (this && this.__importStar) || function (mod) {
     return result;
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.FlagLogReader = exports.FlagLogWriter = exports.undoChanges = exports.sha256 = void 0;
+exports.FlagLogReader = exports.FlagLogWriter = exports.undoChanges = exports.sha256 = exports.tableOf = exports.FLAG_COLUMNS = void 0;
 const crypto_1 = require("crypto");
 const fs = __importStar(require("fs"));
 const path = __importStar(require("path"));
+/** The two tables that keep flags, and the column each keeps them in: the transactions of a block, and those of its expected block (the template). */
+exports.FLAG_COLUMNS = { blocks_summaries: 'transactions', blocks_templates: 'template' };
+const tableOf = ({ table }) => table ?? 'blocks_summaries';
+exports.tableOf = tableOf;
 /** Stands behind a line that was only half written. */
 const CUT = '{"cut":true}';
 const sha256 = (text) => (0, crypto_1.createHash)('sha256').update(text, 'utf8').digest('hex');
@@ -63,6 +67,7 @@ function parseEntry(line) {
     const isHash = (value) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
     const isFlags = (value) => typeof value === 'string' || typeof value === 'number';
     const valid = entry !== null && typeof entry === 'object'
+        && (entry.table === undefined || entry.table === 'blocks_templates')
         && [entry.height, entry.from, entry.to].every(Number.isInteger)
         && [entry.hash, entry.before, entry.after].every(isHash)
         && Array.isArray(entry.changes)

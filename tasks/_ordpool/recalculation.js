@@ -33,10 +33,10 @@ const ordpool_stats_daily_1 = require("../../api/explorer/_ordpool/ordpool-stats
 const ordpool_ots_txid_set_1 = __importDefault(require("../../api/ordpool-ots-txid-set"));
 const ordpool_parser_flag_version_1 = require("../../api/ordpool-parser-flag-version");
 const config_1 = __importDefault(require("../../config"));
-const database_1 = __importDefault(require("../../database"));
 const OrdpoolBlocksRepository_1 = __importStar(require("../../repositories/OrdpoolBlocksRepository"));
 const manual_run_1 = require("./manual-run");
 const flag_log_1 = require("./flag-log");
+const locked_run_1 = require("./locked-run");
 /** Opens the log the options name, before anything else is read. */
 async function openFlagLog({ kind, flagLog }) {
     if (flagLog === null) {
@@ -160,32 +160,16 @@ function storedValue(column, stats) {
  *   not counted,
  * - the free disk space falls below the limit, also where the log lies.
  */
-class Recalculation {
+class Recalculation extends locked_run_1.LockedRun {
     options;
     sources;
-    stop;
-    connection;
     loggedBlocks = new Map();
     undone = { restored: 0, skipped: 0, rebuilt: 0, missing: 0 };
     firstHeight = (0, ordpool_parser_1.getFirstInscriptionHeight)(config_1.default.MEMPOOL.NETWORK);
     constructor(options, sources, stop) {
+        super(options.write, stop, (line) => sources.log(line));
         this.options = options;
         this.sources = sources;
-        this.stop = stop;
-    }
-    async run() {
-        this.connection = await (await database_1.default.getPool()).getConnection();
-        try {
-            const [lock] = await this.query(`SELECT GET_LOCK(CONCAT(DATABASE(), '.ordpool_recalculation'), 0) AS got`);
-            if (lock.got !== 1) {
-                throw new Error('another recalculation is running');
-            }
-            return await this.runLocked();
-        }
-        finally {
-            // Ends an open transaction and frees the lock, also where the server no longer answers.
-            this.connection.destroy();
-        }
     }
     async runLocked() {
         const { kind, write, listed, pauseMs, dailyPause, minFreeBytes, diskPath, flagLog } = this.options;
@@ -275,10 +259,11 @@ class Recalculation {
         const { write, heights } = this.options;
         this.loggedBlocks = await this.logReader().blocks();
         const wanted = new Set(heights);
-        const open = [...this.loggedBlocks.values()].map(([{ hash, height }]) => ({ hash, height, version: null }))
+        const open = [...this.loggedBlocks.values()].flatMap((entries) => [...new Set(entries.map(flag_log_1.tableOf))].map((table) => ({ hash: entries[0].hash, height: entries[0].height, version: null, table })))
             .filter((b) => wanted.has(b.height)).sort((a, b) => a.height - b.height);
         const logged = new Set(open.map((b) => b.height));
-        this.sources.log(`${write ? 'write' : 'dry run'}, flags-undo: ${heights.length} heights, ${open.length} blocks of them in the log, ${heights.length - logged.size} heights not in it, ${settings}`);
+        const templates = open.filter((b) => b.table === 'blocks_templates').length;
+        this.sources.log(`${write ? 'write' : 'dry run'}, flags-undo: ${heights.length} heights, ${open.length - templates} blocks${templates ? ` and ${templates} templates` : ''} of them in the log, ${heights.length - logged.size} heights not in it, ${settings}`);
         return open;
     }
     logWriter() {
@@ -506,10 +491,11 @@ class Recalculation {
      * Puts back what the log says a block held before. The first case that fits
      * decides; a summary that fits none of them was written by someone else.
      */
-    async undoFlags({ hash }) {
-        const entries = this.loggedBlocks.get(hash) ?? [];
+    async undoFlags({ hash, table }) {
+        const entries = (this.loggedBlocks.get(hash) ?? []).filter((e) => (0, flag_log_1.tableOf)(e) === table);
+        const column = flag_log_1.FLAG_COLUMNS[table];
         const [count, result] = await this.transaction(async (query) => {
-            const [row] = await query('SELECT transactions, version FROM blocks_summaries WHERE id = ? FOR UPDATE', [hash]);
+            const [row] = await query(`SELECT ${column} AS transactions, version FROM ${table} WHERE id = ? FOR UPDATE`, [hash]);
             if (!row) {
                 return ['missing', `${hash} has no row any more`];
             }
@@ -522,8 +508,8 @@ class Recalculation {
                 if ((0, flag_log_1.sha256)(text) !== written.before) {
                     throw new Error('the restored summary is not the one that was logged');
                 }
-                await query('UPDATE blocks_summaries SET transactions = ?, version = ? WHERE id = ?', [text, written.from, hash]);
-                const [after] = await query('SELECT transactions, version FROM blocks_summaries WHERE id = ?', [hash]);
+                await query(`UPDATE ${table} SET ${column} = ?, version = ? WHERE id = ?`, [text, written.from, hash]);
+                const [after] = await query(`SELECT ${column} AS transactions, version FROM ${table} WHERE id = ?`, [hash]);
                 if (after.transactions !== text || after.version !== written.from) {
                     throw new Error('the summary reads back differently');
                 }
@@ -538,7 +524,7 @@ class Recalculation {
             throw new Error(`the summary has version ${row.version} and a text the log does not know`);
         });
         this.undone[count]++;
-        return result;
+        return table === 'blocks_templates' ? `template, ${result}` : result;
     }
     /** A block can leave the best chain while it is computed. The shared lock keeps it as it is until the commit. */
     async isInBestChain(query, hash) {
@@ -572,42 +558,6 @@ class Recalculation {
         }
         this.sources.log(`daily rows of ${days.size} days built and compared with their blocks in ${Date.now() - t0} ms`);
         return true;
-    }
-    query = async (sql, params) => (await this.connection.query({ sql, timeout: config_1.default.DATABASE.TIMEOUT }, params))[0];
-    /**
-     * One transaction on the connection of the run, at most three times when it
-     * meets the backend in a deadlock or waits too long for a row. Any other
-     * error ends the run, which closes the connection and thereby undoes it.
-     */
-    async transaction(work) {
-        for (let attempt = 1;; attempt++) {
-            try {
-                await this.query('START TRANSACTION');
-                const result = await work(this.query);
-                await this.query(this.options.write ? 'COMMIT' : 'ROLLBACK');
-                return result;
-            }
-            catch (e) {
-                const errno = e.errno;
-                if ((errno !== 1213 && errno !== 1205) || attempt === 3) {
-                    throw e;
-                }
-                await this.query('ROLLBACK');
-                this.sources.log(`the backend held a row, attempt ${attempt} of 3`);
-            }
-        }
-    }
-    /** Ends early when a signal comes. */
-    pause(ms) {
-        return new Promise((resolve) => {
-            if (this.stop.aborted) {
-                resolve();
-                return;
-            }
-            const end = () => { clearTimeout(timer); this.stop.removeEventListener('abort', end); resolve(); };
-            const timer = setTimeout(end, ms);
-            this.stop.addEventListener('abort', end);
-        });
     }
 }
 exports.Recalculation = Recalculation;
