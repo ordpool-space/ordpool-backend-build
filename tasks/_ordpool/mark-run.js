@@ -127,8 +127,10 @@ class MarkRun extends locked_run_1.LockedRun {
         this.tables = tables;
         this.changes = changes;
     }
-    /** The heights of the range the run goes through. */
-    heights() { return () => true; }
+    /** The blocks the run goes through, out of the stored ones of the range. */
+    choose(blocks) { return blocks; }
+    /** What else the first line of the log says about the run. */
+    details() { return ''; }
     /** What makes the run fail once every block is done; null: nothing. */
     failure() { return null; }
     async runLocked() {
@@ -137,12 +139,12 @@ class MarkRun extends locked_run_1.LockedRun {
         if (write) {
             await this.logWriter().markCut();
         }
-        const blocks = await this.selectBlocks();
-        log(`${write ? 'write' : this.changes ? 'dry run' : 'comparison'}, heights ${start} to ${end}, ${blocks.length} blocks, ${this.tables.join(' and ')}, pause ${pauseMs} ms and from ${dailyPause.from} to ${dailyPause.to}, at least ${minFreeBytes / 1e9} GB free on ${diskPath}`);
+        const { blocks, gaps } = await this.selectBlocks();
+        log(`${write ? 'write' : this.changes ? 'dry run' : 'comparison'}, heights ${start} to ${end}, ${blocks.length} blocks, ${this.tables.join(' and ')}${this.details()}, pause ${pauseMs} ms and from ${dailyPause.from} to ${dailyPause.to}, at least ${minFreeBytes / 1e9} GB free on ${diskPath}`);
         const wrong = new Set();
         let done = 0;
         let last = 'none';
-        const progress = () => `${done} of ${blocks.length} blocks, the last one ${last}, ${this.tally()}`;
+        const progress = () => `${done} of ${blocks.length} blocks, the last one ${last}, ${this.tally()}${gaps}`;
         for (const { height, hash } of blocks) {
             for (let announced = false; !this.stop.aborted && (0, manual_run_1.isPaused)(dailyPause, this.sources.now()); announced = true) {
                 if (!announced) {
@@ -196,7 +198,12 @@ class MarkRun extends locked_run_1.LockedRun {
         }
         return this.sources.flagLog;
     }
-    /** The blocks of the best chain in the range, from below. */
+    /**
+     * The blocks of the best chain in the range, from below. The backend stores
+     * every block from the first inscription on, and an older one when a visitor
+     * asks for it. A run that only reads goes on without the others and says how
+     * many they are; a run that changes something ends.
+     */
     async selectBlocks() {
         const { start, end } = this.options;
         const rows = await this.query('SELECT height, hash FROM blocks WHERE stale = 0 AND height BETWEEN ? AND ? ORDER BY height', [start, end]);
@@ -207,11 +214,13 @@ class MarkRun extends locked_run_1.LockedRun {
                 missing.push(height);
             }
         }
-        if (missing.length) {
+        if (missing.length && (this.changes || !rows.length)) {
             throw new Error(`no block is stored at ${missing.length} heights, the first is ${missing[0]}`);
         }
-        const wanted = this.heights();
-        return rows.filter(({ height }) => wanted(height));
+        return {
+            blocks: this.choose(rows),
+            gaps: missing.length ? `, no block is stored at ${missing.length} heights between ${missing[0]} and ${missing[missing.length - 1]}` : '',
+        };
     }
     /**
      * Writes one row and returns what changed in it. It is locked from the

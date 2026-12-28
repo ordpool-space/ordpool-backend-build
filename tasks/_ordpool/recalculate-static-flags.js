@@ -25,11 +25,17 @@ exports.StaticFlagRun = exports.spread = exports.readStaticFlagOptions = void 0;
  *                 run that writes; dry-run computes, writes and compares inside a
  *                 transaction and rolls it back; write commits it
  *   SAMPLE        required for compare, refused otherwise: "all", or how many
- *                 blocks, spread evenly from START to END, both included
+ *                 blocks, spread evenly over the stored ones, the first and the
+ *                 last included
+ *   SOURCE        who gives the transactions of a block: "esplora", as without
+ *                 this setting, or "bitcoind", which is asked for one block
+ *                 after the other. Only for compare, refused otherwise
  *   BITS          required for dry-run and write, refused for compare: the flags
  *                 to correct, by the names below. Every other flag is compared
  *                 and counted, and stays as it is stored
- *   START, END    a range of heights, both ends included
+ *   START, END    a range of heights, both ends included. compare leaves out a
+ *                 height without a stored block and names their number at the
+ *                 end; dry-run and write end at once when there is one
  *   CONTROL       required for a dry run, refused otherwise: heights that are known
  *                 to hold a wrong flag of BITS. The run fails when it finds none in one
  *   PAUSE_MS      pause after every block
@@ -80,7 +86,7 @@ const flag_log_1 = require("./flag-log");
 const flag_reasons_1 = require("./flag-reasons");
 const manual_run_1 = require("./manual-run");
 const mark_run_1 = require("./mark-run");
-const USAGE = 'MODE=compare|dry-run|write [SAMPLE=all|n] [BITS=name,name] START=n END=n [CONTROL=n,n] [FLAG_LOG=path] PAUSE_MS=n PAUSE_FROM=hh:mm PAUSE_TO=hh:mm MIN_FREE_GB=n DISK_PATH=path node tasks/_ordpool/recalculate-static-flags.js';
+const USAGE = 'MODE=compare|dry-run|write [SAMPLE=all|n] [SOURCE=esplora|bitcoind] [BITS=name,name] START=n END=n [CONTROL=n,n] [FLAG_LOG=path] PAUSE_MS=n PAUSE_FROM=hh:mm PAUSE_TO=hh:mm MIN_FREE_GB=n DISK_PATH=path node tasks/_ordpool/recalculate-static-flags.js';
 /** Every setting is required in its mode and none is defaulted. */
 function readStaticFlagOptions(env) {
     if (env.MODE === 'compare') {
@@ -94,13 +100,19 @@ function readStaticFlagOptions(env) {
         if (sample !== null && (sample < 2 || sample > options.end - options.start + 1)) {
             throw new Error(`SAMPLE ${sample} is not between 2 and the ${options.end - options.start + 1} heights of the range`);
         }
-        return { ...options, write: false, control: [], flagLog: null, bits: null, sample };
+        const source = node_sources_1.BLOCK_SOURCES.find((known) => known === (env.SOURCE ?? 'esplora'));
+        if (!source) {
+            throw new Error(`SOURCE is none of ${node_sources_1.BLOCK_SOURCES.join(' ')}: ${env.SOURCE}`);
+        }
+        return { ...options, write: false, control: [], flagLog: null, bits: null, sample, source };
     }
     if (env.MODE !== 'dry-run' && env.MODE !== 'write') {
         throw new Error(`MODE is neither compare nor dry-run nor write: ${env.MODE}`);
     }
-    if (env.SAMPLE !== undefined) {
-        throw new Error('SAMPLE belongs to MODE=compare');
+    for (const name of ['SAMPLE', 'SOURCE']) {
+        if (env[name] !== undefined) {
+            throw new Error(`${name} belongs to MODE=compare`);
+        }
     }
     if (!env.BITS) {
         throw new Error('BITS is missing');
@@ -112,10 +124,10 @@ function readStaticFlagOptions(env) {
         }
         return flag;
     });
-    return { ...(0, mark_run_1.readMarkOptions)(env), bits, sample: null };
+    return { ...(0, mark_run_1.readMarkOptions)(env), bits, sample: null, source: 'esplora' };
 }
 exports.readStaticFlagOptions = readStaticFlagOptions;
-/** Heights spread evenly over a range, both ends included. */
+/** Whole numbers spread evenly over a range, both ends included. */
 const spread = (start, end, count) => new Set(Array.from({ length: count }, (_, i) => start + Math.round(i * (end - start) / (count - 1))));
 exports.spread = spread;
 /** A script that only one of the two calls multisig: the esplora server by its type name, or Bitcoin Core's Solver. */
@@ -139,13 +151,15 @@ class StaticFlagRun extends mark_run_1.MarkRun {
         const spent = Object.entries(this.spent).map(([name, ms]) => `${name} ${Math.round(ms)} ms`).join(', ');
         return `${JSON.stringify(this.counts)}, ${spent}`;
     }
-    heights() {
-        const { sample, start, end } = this.options;
+    details() { return `, transactions from ${this.options.source}`; }
+    choose(blocks) {
+        const { sample } = this.options;
         if (sample === null) {
-            return () => true;
+            return blocks;
         }
-        const chosen = (0, exports.spread)(start, end, sample);
-        return (height) => chosen.has(height);
+        // More places than blocks give every block once.
+        const chosen = (0, exports.spread)(0, blocks.length - 1, sample);
+        return blocks.filter((_, i) => chosen.has(i));
     }
     failure() {
         const { unexplained, unreadable, otherMultisig } = this.counts;
@@ -254,6 +268,6 @@ if (require.main === module) {
             const options = readStaticFlagOptions(process.env);
             return { options, flagLog: options.flagLog === null ? null : await flag_log_1.FlagLogWriter.open(options.flagLog) };
         },
-        run: ({ options, flagLog }, stop, log) => new StaticFlagRun(options, { ...(0, node_sources_1.nodeSources)(), flagLog, log }, stop).run(),
+        run: ({ options, flagLog }, stop, log) => new StaticFlagRun(options, { ...(0, node_sources_1.nodeSources)(options.source), flagLog, log }, stop).run(),
     });
 }
