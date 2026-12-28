@@ -13,8 +13,7 @@ const config_1 = __importDefault(require("../../config"));
  * The value is the one `Common.calcEffectiveFeeStatistics` gives a new block,
  * to the last digit; median-fee-rate.test.ts holds the two together. It stands
  * here on its own because `Common` brings the whole backend with it, polling
- * and node connection included, which a program that only reads the database
- * must not start.
+ * and timers included, which a program someone starts by hand must not start.
  */
 function medianFeeRate(summary) {
     if (summary.length <= 1) {

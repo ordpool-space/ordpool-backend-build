@@ -15,20 +15,26 @@ class LockedRun {
     commits;
     stop;
     say;
+    locks;
     connection;
     constructor(
     /** false: every transaction is rolled back after its work is done. */
-    commits, stop, say) {
+    commits, stop, say, 
+    /** false: the run only reads, so it may go on beside one that writes. */
+    locks = true) {
         this.commits = commits;
         this.stop = stop;
         this.say = say;
+        this.locks = locks;
     }
     async run() {
         this.connection = await (await database_1.default.getPool()).getConnection();
         try {
-            const [lock] = await this.query(`SELECT GET_LOCK(CONCAT(DATABASE(), '.ordpool_recalculation'), 0) AS got`);
-            if (lock.got !== 1) {
-                throw new Error('another recalculation is running');
+            if (this.locks) {
+                const [lock] = await this.query(`SELECT GET_LOCK(CONCAT(DATABASE(), '.ordpool_recalculation'), 0) AS got`);
+                if (lock.got !== 1) {
+                    throw new Error('another recalculation is running');
+                }
             }
             return await this.runLocked();
         }

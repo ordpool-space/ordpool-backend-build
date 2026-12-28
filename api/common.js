@@ -50,6 +50,8 @@ const MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE = 80;
 const MAX_STANDARD_P2WSH_SCRIPT_SIZE = 3600;
 const MAX_STANDARD_SCRIPTSIG_SIZE = 1650;
 const DUST_RELAY_TX_FEE = 3;
+const MAX_DUST_OUTPUTS_PER_TX = 1; // HACK -- Ordpool: src/policy/policy.h in Bitcoin Core v30.2
+const TX_MIN_STANDARD_VERSION = 1; // HACK -- Ordpool: src/policy/policy.h in Bitcoin Core v30.2
 const MAX_OP_RETURN_RELAY = 83;
 const DEFAULT_PERMIT_BAREMULTISIG = true;
 const MAX_TX_LEGACY_SIGOPS = 2_500 * 4; // witness-adjusted sigops
@@ -180,6 +182,10 @@ class Common {
      * For now, just pull out individual rules into versioned functions where necessary.
      */
     static isNonStandard(tx, height) {
+        // HACK -- Ordpool: a coinbase is never relayed, so no rule below applies to it (Bitcoin Core v30.2, src/validation.cpp, PreChecks refuses it as "coinbase")
+        if (tx.vin[0]?.is_coinbase) {
+            return false;
+        }
         // version
         if (this.isNonStandardVersion(tx, height)) {
             return true;
@@ -211,19 +217,35 @@ class Common {
                 return true;
             }
             // scriptsig-not-pushonly
+            /* HACK -- Ordpool: the script decides, the opcode names in the text of the server are another source
             if (vin.scriptsig_asm?.length) {
-                for (const op of vin.scriptsig_asm.split(' ')) {
-                    if (bitcoin_script_1.opcodes[op] && bitcoin_script_1.opcodes[op] > bitcoin_script_1.opcodes['OP_16']) {
-                        return true;
-                    }
+              for (const op of vin.scriptsig_asm.split(' ')) {
+                if (opcodes[op] && opcodes[op] > opcodes['OP_16']) {
+                  return true;
                 }
+              }
+            }
+            */
+            // (Bitcoin Core v30.2, IsStandardTx in src/policy/policy.cpp, IsPushOnly in src/script/script.cpp)
+            if (!(0, ordpool_parser_1.isPushOnly)(vin.scriptsig)) {
+                return true;
             }
             // bad-txns-nonstandard-inputs
+            const spentType = vin.prevout && (0, ordpool_parser_1.solveScript)(vin.prevout.scriptpubkey).type; // HACK -- Ordpool
+            /* HACK -- Ordpool: the script decides, not the type name of the server
             if (vin.prevout?.scriptpubkey_type === 'p2sh') {
+            */
+            if (spentType === 'scripthash') {
                 // TODO: evaluate script (https://github.com/bitcoin/bitcoin/blob/1ac627c485a43e50a9a49baddce186ee3ad4daad/src/policy/policy.cpp#L177)
                 // countScriptSigops returns the witness-scaled sigops, so divide by 4 before comparison with MAX_P2SH_SIGOPS
                 const sigops = (transaction_utils_1.default.countScriptSigops(vin.inner_redeemscript_asm) / 4);
                 if (sigops > MAX_P2SH_SIGOPS) {
+                    return true;
+                }
+                // HACK -- Ordpool: only version 0 has a meaning inside P2SH, every other witness program is kept for upgrades
+                // (Bitcoin Core v30.2, SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_WITNESS_PROGRAM in VerifyWitnessProgram, src/script/interpreter.cpp)
+                const redeemScript = (0, ordpool_parser_1.getRedeemScript)(vin.scriptsig);
+                if (redeemScript !== null && ['witness_unknown', 'witness_v1_taproot', 'anchor'].includes((0, ordpool_parser_1.solveScript)(redeemScript).type)) {
                     return true;
                 }
                 // HACK -- Ordpool: the script says that this is an anchor, whatever the esplora server calls its type
@@ -232,75 +254,114 @@ class Common {
                 if (this.isNonStandardAnchor(vin, height)) {
                     return true;
                 }
+                /* HACK -- Ordpool: the script decides, a server can call an unknown script anything
+                } else if (['unknown', 'provably_unspendable', 'empty'].includes(vin.prevout?.scriptpubkey_type || '')) {
+                  return true;
+                } else if (vin.prevout?.scriptpubkey_type === 'anchor' && this.isNonStandardAnchor(vin, height)) {
+                  return true;
+                */
             }
-            else if (['unknown', 'provably_unspendable', 'empty'].includes(vin.prevout?.scriptpubkey_type || '')) {
-                return true;
-            }
-            else if (vin.prevout?.scriptpubkey_type === 'anchor' && this.isNonStandardAnchor(vin, height)) {
+            else if (spentType === 'nonstandard' || spentType === 'witness_unknown') {
                 return true;
             }
             // bad-witness-nonstandard
+            /* HACK -- Ordpool: the parser reads the witness the way Bitcoin Core does, upstream returns false for three non-standard cases
             if (vin.prevout?.scriptpubkey_type === 'v1_p2tr' && vin.witness?.length) {
-                const hasAnnex = vin.witness.length > 1 && vin.witness[vin.witness.length - 1].startsWith('50');
-                // annex is non-standard
-                if (hasAnnex) {
+              const hasAnnex = vin.witness.length > 1 && vin.witness[vin.witness.length - 1].startsWith('50');
+              // annex is non-standard
+              if (hasAnnex) {
+                return true;
+              }
+              if (vin.witness.length > (hasAnnex ? 2 : 1)) {
+                // script path spend
+                const controlBlock = vin.witness[vin.witness.length - (hasAnnex ? 2 : 1)];
+                // control block is required
+                if (!controlBlock.length) {
+                  return false;
+                } else {
+                  // Leaf version must be 0xc0 (aka Tapscript, see BIP 342)
+                  if ((parseInt(controlBlock.slice(0, 2), 16) & 0xfe) !== 0xc0) {
+                    return false;
+                  }
+                }
+                // remaining witness items (except for the script) must be within MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE limit
+                if (vin.witness.slice(0, vin.witness.length - (hasAnnex ? 3 : 2)).some(v => v.length > 160)) {
+                  return false;
+                }
+              }
+            }
+            // TODO: other bad-witness-nonstandard cases
+            */
+            if (vin.prevout && vin.witness?.length) {
+                // HACK -- Ordpool: P2WSH limits, a witness on an anchor or on a script without a witness program, Taproot annex, control block and stack items
+                // (Bitcoin Core v30.2, IsWitnessStandard in src/policy/policy.cpp)
+                if (!(0, ordpool_parser_1.isWitnessStandard)(vin.prevout.scriptpubkey, vin.scriptsig, vin.witness)) {
                     return true;
                 }
-                if (vin.witness.length > (hasAnnex ? 2 : 1)) {
-                    // script path spend
-                    const controlBlock = vin.witness[vin.witness.length - (hasAnnex ? 2 : 1)];
-                    // control block is required
-                    if (!controlBlock.length) {
-                        return false;
-                    }
-                    else {
-                        // Leaf version must be 0xc0 (aka Tapscript, see BIP 342)
-                        if ((parseInt(controlBlock.slice(0, 2), 16) & 0xfe) !== 0xc0) {
-                            return false;
-                        }
-                    }
-                    // remaining witness items (except for the script) must be within MAX_STANDARD_TAPSCRIPT_STACK_ITEM_SIZE limit
-                    if (vin.witness.slice(0, vin.witness.length - (hasAnnex ? 3 : 2)).some(v => v.length > 160)) {
-                        return false;
+                // a Taproot script path spend: script and control block are the last two items, an annex is refused above
+                if (vin.witness.length > 1 && spentType === 'witness_v1_taproot') {
+                    // HACK -- Ordpool: another leaf version than 0xc0 (Tapscript, BIP 342) is kept for upgrades, and so is every OP_SUCCESS
+                    // (Bitcoin Core v30.2, SCRIPT_VERIFY_DISCOURAGE_UPGRADABLE_TAPROOT_VERSION and SCRIPT_VERIFY_DISCOURAGE_OP_SUCCESS in src/script/interpreter.cpp).
+                    // Both are policy since v0.21.0, before Taproot was active (block 709632), so no height applies.
+                    const leafVersion = parseInt(vin.witness[vin.witness.length - 1].slice(0, 2), 16) & 0xfe;
+                    if (leafVersion !== 0xc0 || (0, ordpool_parser_1.hasOpSuccess)(vin.witness[vin.witness.length - 2])) {
+                        return true;
                     }
                 }
             }
-            // TODO: other bad-witness-nonstandard cases
         }
         // output validation
         let opreturnCount = 0;
         let opreturnBytes = 0;
+        let dustCount = 0; // HACK -- Ordpool
         for (const vout of tx.vout) {
             // scriptpubkey
+            /* HACK -- Ordpool: the script decides, a server can call an unknown script anything
             if (['nonstandard', 'provably_unspendable', 'empty'].includes(vout.scriptpubkey_type)) {
-                // (non-standard output type)
+              // (non-standard output type)
+              return true;
+            } else if (vout.scriptpubkey_type === 'unknown') {
+              // undefined segwit version/length combinations are actually standard in outputs
+              // https://github.com/bitcoin/bitcoin/blob/2c79abc7ad4850e9e3ba32a04c530155cda7f980/src/script/interpreter.cpp#L1950-L1951
+              if (vout.scriptpubkey.startsWith('00') || !this.isWitnessProgram(vout.scriptpubkey)) {
+                return true;
+              }
+            } else if (vout.scriptpubkey_type === 'multisig') {
+              if (!DEFAULT_PERMIT_BAREMULTISIG) {
+                // bare-multisig
+                return true;
+              }
+              const mOfN = parseMultisigScript(vout.scriptpubkey_asm);
+              if (!mOfN || mOfN.n < 1 || mOfN.n > 3 || mOfN.m < 1 || mOfN.m > mOfN.n) {
+                // (non-standard bare multisig threshold)
+                return true;
+              }
+            } else if (vout.scriptpubkey_type === 'op_return') {
+              opreturnCount++;
+              opreturnBytes += vout.scriptpubkey.length / 2;
+            }
+            */
+            // (Bitcoin Core v30.2, IsStandard in src/policy/policy.cpp, Solver in src/script/solver.cpp)
+            const solved = (0, ordpool_parser_1.solveScript)(vout.scriptpubkey);
+            if (solved.type === 'nonstandard') {
                 return true;
             }
-            else if (vout.scriptpubkey_type === 'unknown') {
-                // undefined segwit version/length combinations are actually standard in outputs
-                // https://github.com/bitcoin/bitcoin/blob/2c79abc7ad4850e9e3ba32a04c530155cda7f980/src/script/interpreter.cpp#L1950-L1951
-                if (vout.scriptpubkey.startsWith('00') || !this.isWitnessProgram(vout.scriptpubkey)) {
+            else if (solved.type === 'multisig') {
+                if (!DEFAULT_PERMIT_BAREMULTISIG || solved.n < 1 || solved.n > 3 || solved.m < 1 || solved.m > solved.n) {
                     return true;
                 }
             }
-            else if (vout.scriptpubkey_type === 'multisig') {
-                if (!DEFAULT_PERMIT_BAREMULTISIG) {
-                    // bare-multisig
-                    return true;
-                }
-                const mOfN = (0, bitcoin_script_1.parseMultisigScript)(vout.scriptpubkey_asm);
-                if (!mOfN || mOfN.n < 1 || mOfN.n > 3 || mOfN.m < 1 || mOfN.m > mOfN.n) {
-                    // (non-standard bare multisig threshold)
-                    return true;
-                }
-            }
-            else if (vout.scriptpubkey_type === 'op_return') {
+            else if (solved.type === 'nulldata') {
                 opreturnCount++;
                 opreturnBytes += vout.scriptpubkey.length / 2;
             }
             // dust
             // (we could probably hardcode this for the different output types...)
+            /* HACK -- Ordpool: the script decides, not the type name of the server
             if (vout.scriptpubkey_type !== 'op_return') {
+            */
+            // HACK -- Ordpool: no OP_RETURN output is dust, whatever the server calls it (Bitcoin Core v30.2, GetDustThreshold in src/policy/policy.cpp, IsUnspendable in src/script/script.h)
+            if (solved.type !== 'nulldata') {
                 let dustSize = (vout.scriptpubkey.length / 2);
                 // add varint length overhead
                 dustSize += (0, bitcoin_script_1.getVarIntLength)(dustSize);
@@ -314,9 +375,16 @@ class Common {
                 }
                 if (vout.value < (dustSize * DUST_RELAY_TX_FEE)) {
                     // under minimum output size
+                    /* HACK -- Ordpool: counted and judged after the loop, a later output can be non-standard for its own reason
                     return !Common.isStandardEphemeralDust(tx, height);
+                    */
+                    dustCount++;
                 }
             }
+        }
+        // HACK -- Ordpool: at most one dust output, and only without a fee (Bitcoin Core v30.2, IsStandardTx in src/policy/policy.cpp, PreCheckEphemeralTx in src/policy/ephemeral_policy.cpp)
+        if (dustCount > MAX_DUST_OUTPUTS_PER_TX || (dustCount > 0 && !this.isStandardEphemeralDust(tx, height))) {
+            return true;
         }
         // op_return
         if (opreturnCount > 0) {
@@ -367,7 +435,7 @@ class Common {
             // V3 transactions were non-standard to spend before v28.x (scheduled for 2024/09/30 https://github.com/bitcoin/bitcoin/issues/29891)
             TX_MAX_STANDARD_VERSION = 2;
         }
-        if (tx.version > TX_MAX_STANDARD_VERSION) {
+        if (tx.version > TX_MAX_STANDARD_VERSION || tx.version < TX_MIN_STANDARD_VERSION) { // HACK -- Ordpool: the lower bound (Bitcoin Core v30.2, IsStandardTx in src/policy/policy.cpp)
             return true;
         }
         return false;
@@ -619,6 +687,29 @@ class Common {
             return Number(flags);
             */
         }
+        // HACK -- Ordpool: the static flags of mempool are a function of their own
+        flags = this.setStaticFlags(tx, flags, height);
+        // HACK -- Ordpool: parser ORs in artifact (parser-derived) flags and
+        // returns the combined bigint. Placed at the very end so the early-
+        // return path above (when tx.flags was already computed) skips this
+        // call -- the parser-derived bits are static once the witness is known.
+        // The OTS bit is handled separately above the early-return because it's
+        // dynamic (eventual consistency from the poller); see the addOtsFlag
+        // block earlier in this function.
+        try {
+            flags = await ordpool_parser_1.DigitalArtifactAnalyserService.analyseTransaction(tx, flags);
+        }
+        catch (e) {
+            logger_1.default.warn('ordpool-parser analyseTransaction failed: ' + (e instanceof Error ? e.message : e));
+        }
+        return flags.toString();
+    }
+    /**
+     * HACK -- Ordpool: the flags of mempool that follow from the transaction, the
+     * outputs it spends and its height alone, without the parser. A program that
+     * compares stored flags needs only these (tasks/_ordpool/).
+     */
+    static setStaticFlags(tx, flags, height) {
         // Process static flags
         if (tx.version === 1) {
             flags |= mempool_interfaces_1.TransactionFlags.v1;
@@ -801,20 +892,7 @@ class Common {
         if (this.isNonStandard(tx, height)) {
             flags |= mempool_interfaces_1.TransactionFlags.nonstandard;
         }
-        // HACK -- Ordpool: parser ORs in artifact (parser-derived) flags and
-        // returns the combined bigint. Placed at the very end so the early-
-        // return path above (when tx.flags was already computed) skips this
-        // call -- the parser-derived bits are static once the witness is known.
-        // The OTS bit is handled separately above the early-return because it's
-        // dynamic (eventual consistency from the poller); see the addOtsFlag
-        // block earlier in this function.
-        try {
-            flags = await ordpool_parser_1.DigitalArtifactAnalyserService.analyseTransaction(tx, flags);
-        }
-        catch (e) {
-            logger_1.default.warn('ordpool-parser analyseTransaction failed: ' + (e instanceof Error ? e.message : e));
-        }
-        return flags.toString();
+        return flags;
     }
     // HACK -- Ordpool: async
     static async classifyTransaction(tx, height) {

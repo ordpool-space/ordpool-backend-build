@@ -1,27 +1,4 @@
 "use strict";
-var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
-    if (k2 === undefined) k2 = k;
-    var desc = Object.getOwnPropertyDescriptor(m, k);
-    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
-      desc = { enumerable: true, get: function() { return m[k]; } };
-    }
-    Object.defineProperty(o, k2, desc);
-}) : (function(o, m, k, k2) {
-    if (k2 === undefined) k2 = k;
-    o[k2] = m[k];
-}));
-var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
-    Object.defineProperty(o, "default", { enumerable: true, value: v });
-}) : function(o, v) {
-    o["default"] = v;
-});
-var __importStar = (this && this.__importStar) || function (mod) {
-    if (mod && mod.__esModule) return mod;
-    var result = {};
-    if (mod != null) for (var k in mod) if (k !== "default" && Object.prototype.hasOwnProperty.call(mod, k)) __createBinding(result, mod, k);
-    __setModuleDefault(result, mod);
-    return result;
-};
 var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
@@ -71,64 +48,26 @@ exports.NonstandardRun = exports.withoutMarks = exports.judge = exports.readNons
  * error ends it with that row rolled back.
  * Exit code: 0 complete, 1 stopped by an error, 2 wrong usage, 3 stopped by a signal.
  */
-const fs = __importStar(require("fs"));
-const path = __importStar(require("path"));
-const rbitcoin_readiness_1 = require("../../api/_ordpool/rbitcoin-readiness");
-const bitcoin_api_factory_1 = __importDefault(require("../../api/bitcoin/bitcoin-api-factory"));
+// First, because esplora-api and common import each other: loaded from this end, Common is there when esplora-api reads it.
+const node_sources_1 = require("./node-sources");
 const common_1 = require("../../api/common");
 const ordpool_parser_flag_version_1 = require("../../api/ordpool-parser-flag-version");
 const transaction_utils_1 = __importDefault(require("../../api/transaction-utils"));
 const mempool_interfaces_1 = require("../../mempool.interfaces");
 const flag_log_1 = require("./flag-log");
-const locked_run_1 = require("./locked-run");
 const manual_run_1 = require("./manual-run");
+const mark_run_1 = require("./mark-run");
 const USAGE = 'MODE=dry-run|write TEMPLATES=yes|no START=n END=n [CONTROL=n,n] [FLAG_LOG=path] PAUSE_MS=n PAUSE_FROM=hh:mm PAUSE_TO=hh:mm MIN_FREE_GB=n DISK_PATH=path node tasks/_ordpool/recalculate-nonstandard.js';
 const ANCHOR_SCRIPT = '51024e73';
 /** Transactions fetched with one request. */
 const FETCH_SIZE = 50;
 /** Every setting is required and none is defaulted. */
 function readNonstandardOptions(env) {
-    if (env.MODE !== 'dry-run' && env.MODE !== 'write') {
-        throw new Error(`MODE is neither dry-run nor write: ${env.MODE}`);
-    }
+    const options = (0, mark_run_1.readMarkOptions)(env);
     if (env.TEMPLATES !== 'yes' && env.TEMPLATES !== 'no') {
         throw new Error(`TEMPLATES is neither yes nor no: ${env.TEMPLATES}`);
     }
-    const write = env.MODE === 'write';
-    if (write && !env.FLAG_LOG) {
-        throw new Error('FLAG_LOG is missing');
-    }
-    if (!write && env.FLAG_LOG !== undefined) {
-        throw new Error('MODE=dry-run keeps no log, FLAG_LOG has no meaning');
-    }
-    if (!write && !env.CONTROL) {
-        throw new Error('CONTROL is missing');
-    }
-    if (write && env.CONTROL !== undefined) {
-        throw new Error('CONTROL belongs to a dry run: a run that is continued finds nothing in a block it has done');
-    }
-    if (!env.DISK_PATH) {
-        throw new Error('DISK_PATH is missing');
-    }
-    const start = (0, manual_run_1.readWhole)(env, 'START');
-    const end = (0, manual_run_1.readWhole)(env, 'END');
-    if (start > end) {
-        throw new Error(`START ${start} is above END ${end}`);
-    }
-    const control = env.CONTROL ? env.CONTROL.split(',').map((height) => (0, manual_run_1.readWhole)({ CONTROL: height }, 'CONTROL')) : [];
-    const outside = control.filter((height) => height < start || height > end);
-    if (outside.length) {
-        throw new Error(`CONTROL names ${outside.join(' ')}, outside START and END`);
-    }
-    return {
-        write, start, end, control,
-        templates: env.TEMPLATES === 'yes',
-        pauseMs: (0, manual_run_1.readWhole)(env, 'PAUSE_MS'),
-        dailyPause: (0, manual_run_1.readDailyPause)(env),
-        minFreeBytes: (0, manual_run_1.readWhole)(env, 'MIN_FREE_GB') * 1e9,
-        diskPath: env.DISK_PATH,
-        flagLog: env.FLAG_LOG ?? null,
-    };
+    return { ...options, templates: env.TEMPLATES === 'yes' };
 }
 exports.readNonstandardOptions = readNonstandardOptions;
 const isMarked = ({ flags }) => (BigInt(flags ?? 0) & mempool_interfaces_1.TransactionFlags.nonstandard) !== 0n;
@@ -144,124 +83,34 @@ function judge(tx, height) {
 }
 exports.judge = judge;
 /** Takes the mark off the named transactions and proves that nothing else in the text moved. */
-function withoutMarks(text, txids) {
-    const transactions = JSON.parse(text);
-    const changes = [];
-    for (const tx of transactions) {
-        if (tx.flags === undefined || !txids.has(tx.txid) || !isMarked(tx)) {
-            continue;
-        }
-        const before = tx.flags;
-        const flags = BigInt(before) & ~mempool_interfaces_1.TransactionFlags.nonstandard;
-        // A number stays one as long as it can hold the value.
-        tx.flags = typeof before === 'number' && Number.isSafeInteger(before) ? Number(flags) : flags.toString();
-        changes.push([tx.txid, before, tx.flags]);
-    }
-    const result = JSON.stringify(transactions);
-    for (const [txid, before, after] of changes) {
-        if ((BigInt(before) ^ BigInt(after)) !== mempool_interfaces_1.TransactionFlags.nonstandard) {
-            throw new Error(`${txid} would change from ${before} to ${after}`);
-        }
-    }
-    if ((0, flag_log_1.undoChanges)(result, changes) !== text) {
-        throw new Error('the stored text could not be restored to the character');
-    }
-    return { text: result, changes };
-}
+const withoutMarks = (text, txids) => (0, mark_run_1.editFlags)(text, withoutMark(txids));
 exports.withoutMarks = withoutMarks;
-class NonstandardRun extends locked_run_1.LockedRun {
-    options;
+const withoutMark = (txids) => new Map([...txids].map((txid) => [txid, { set: 0n, clear: mempool_interfaces_1.TransactionFlags.nonstandard }]));
+class NonstandardRun extends mark_run_1.MarkRun {
     sources;
     counts = {};
-    tables;
+    expected = 'no wrong mark';
     constructor(options, sources, stop) {
-        super(options.write, stop, (line) => sources.log(line));
-        this.options = options;
+        super(options, sources, stop, options.templates ? ['blocks_summaries', 'blocks_templates'] : ['blocks_summaries']);
         this.sources = sources;
-        this.tables = options.templates ? ['blocks_summaries', 'blocks_templates'] : ['blocks_summaries'];
         for (const table of this.tables) {
             this.counts[table] = { changedRows: 0, unchangedRows: 0, withoutRow: 0, leftToBackend: 0, unreadable: 0, cleared: 0, nonstandard: 0, otherCause: 0, unknown: 0 };
         }
     }
-    async runLocked() {
-        const { write, start, end, control, pauseMs, dailyPause, minFreeBytes, diskPath, flagLog } = this.options;
-        const { log } = this.sources;
-        if (write) {
-            await this.logWriter().markCut();
-        }
-        const blocks = await this.selectBlocks();
-        log(`${write ? 'write' : 'dry run'}, heights ${start} to ${end}, ${blocks.length} blocks, ${this.tables.join(' and ')}, pause ${pauseMs} ms and from ${dailyPause.from} to ${dailyPause.to}, at least ${minFreeBytes / 1e9} GB free on ${diskPath}`);
-        const wrong = new Set();
-        let done = 0;
-        let last = 'none';
-        const progress = () => `${done} of ${blocks.length} blocks, the last one ${last}, ${JSON.stringify(this.counts)}`;
-        for (const { height, hash } of blocks) {
-            for (let announced = false; !this.stop.aborted && (0, manual_run_1.isPaused)(dailyPause, this.sources.now()); announced = true) {
-                if (!announced) {
-                    log(`waiting for the end of the daily pause at ${dailyPause.to}, ${progress()}`);
-                }
-                await this.pause(5000);
+    tally() { return JSON.stringify(this.counts); }
+    async visit(height, hash) {
+        const verdicts = new Map();
+        let wrong = false;
+        for (const table of this.tables) {
+            const cleared = await this.recalculate(table, height, hash, verdicts);
+            if (cleared === null) {
+                return null;
             }
-            if (this.stop.aborted) {
-                log(`stopped, ${progress()}`);
-                return 'stopped';
-            }
-            for (const place of flagLog ? [diskPath, path.dirname(flagLog)] : [diskPath]) {
-                const free = await this.sources.freeBytes(place);
-                if (free < minFreeBytes) {
-                    throw new Error(`only ${(free / 1e9).toFixed(1)} GB free on ${place}, ${progress()}`);
-                }
-            }
-            try {
-                const verdicts = new Map();
-                for (const table of this.tables) {
-                    const cleared = await this.recalculate(table, height, hash, verdicts);
-                    if (cleared === null) {
-                        log(`stopped, ${progress()}`);
-                        return 'stopped';
-                    }
-                    if (cleared && table === 'blocks_summaries') {
-                        wrong.add(height);
-                    }
-                }
-            }
-            catch (e) {
-                throw new Error(`block ${height} ${hash}: ${e instanceof Error ? e.message : e}. ${progress()}`);
-            }
-            last = `${height}`;
-            if (++done % 1000 === 0) {
-                log(progress());
-            }
-            await this.pause(pauseMs);
-        }
-        const without = control.filter((height) => !wrong.has(height));
-        if (without.length) {
-            throw new Error(`no wrong mark found at ${without.join(' ')}, which CONTROL names, ${progress()}`);
-        }
-        log(`complete, ${progress()}`);
-        return 'complete';
-    }
-    logWriter() {
-        if (!this.sources.flagLog) {
-            throw new Error('no log to write the flags to');
-        }
-        return this.sources.flagLog;
-    }
-    /** The blocks of the best chain in the range, from below. */
-    async selectBlocks() {
-        const { start, end } = this.options;
-        const rows = await this.query('SELECT height, hash FROM blocks WHERE stale = 0 AND height BETWEEN ? AND ? ORDER BY height', [start, end]);
-        const found = new Set(rows.map((row) => row.height));
-        const missing = [];
-        for (let height = start; height <= end; height++) {
-            if (!found.has(height)) {
-                missing.push(height);
+            if (cleared && table === 'blocks_summaries') {
+                wrong = true;
             }
         }
-        if (missing.length) {
-            throw new Error(`no block is stored at ${missing.length} heights, the first is ${missing[0]}`);
-        }
-        return rows;
+        return wrong;
     }
     /** One row of one table: how many marks went. Null: a signal came before the row was written. */
     async recalculate(table, height, hash, verdicts) {
@@ -283,7 +132,7 @@ class NonstandardRun extends locked_run_1.LockedRun {
             counts.unchangedRows++;
             return 0;
         }
-        if (JSON.stringify(stored) !== row.transactions || new Set(stored.map((tx) => tx.txid)).size !== stored.length) {
+        if (!(0, mark_run_1.isReadable)(stored, row.transactions)) {
             counts.unreadable++;
             this.sources.log(`${name}: the row does not hold the text the backend writes, left as it is`);
             return 0;
@@ -292,7 +141,7 @@ class NonstandardRun extends locked_run_1.LockedRun {
             return null;
         }
         const wrong = new Set(marked.filter((txid) => verdicts.get(txid) === 'cleared'));
-        const cleared = wrong.size ? await this.clear(table, height, hash, wrong) : 0;
+        const cleared = wrong.size ? (await this.writeFlags(table, height, hash, withoutMark(wrong))).length : 0;
         const kept = { nonstandard: 0, otherCause: 0, unknown: 0 };
         for (const txid of marked) {
             const verdict = verdicts.get(txid);
@@ -326,36 +175,6 @@ class NonstandardRun extends locked_run_1.LockedRun {
         }
         return !this.stop.aborted;
     }
-    /**
-     * Writes one row. It is locked from the read to the write, so nothing the
-     * backend stores in between is lost, and the log has it on disk before it is
-     * committed. The version stays: the row holds what the backend would compute.
-     */
-    async clear(table, height, hash, wrong) {
-        const column = flag_log_1.FLAG_COLUMNS[table];
-        return this.transaction(async (query) => {
-            const [row] = await query(`SELECT ${column} AS transactions, version FROM ${table} WHERE id = ? FOR UPDATE`, [hash]);
-            if (!row) {
-                return 0;
-            }
-            const { text, changes } = withoutMarks(row.transactions, wrong);
-            if (!changes.length) {
-                return 0;
-            }
-            await query(`UPDATE ${table} SET ${column} = ? WHERE id = ?`, [text, hash]);
-            const [after] = await query(`SELECT ${column} AS transactions, version FROM ${table} WHERE id = ?`, [hash]);
-            if (after.transactions !== text || after.version !== row.version) {
-                throw new Error('the row reads back differently');
-            }
-            if (this.options.write) {
-                await this.logWriter().append({
-                    ...(table === 'blocks_templates' ? { table } : {}),
-                    height, hash, from: row.version, to: row.version, before: (0, flag_log_1.sha256)(row.transactions), after: (0, flag_log_1.sha256)(text), changes,
-                });
-            }
-            return changes.length;
-        });
-    }
 }
 exports.NonstandardRun = NonstandardRun;
 if (require.main === module) {
@@ -366,20 +185,6 @@ if (require.main === module) {
             const options = readNonstandardOptions(process.env);
             return { options, flagLog: options.flagLog === null ? null : await flag_log_1.FlagLogWriter.open(options.flagLog) };
         },
-        run: ({ options, flagLog }, stop, log) => new NonstandardRun(options, {
-            readTransactions: async (txids) => {
-                // Only the backend service polls on a timer; without an answer the gate stays closed.
-                const gate = (0, rbitcoin_readiness_1.esploraReadiness)();
-                await gate?.poll();
-                if (gate && !gate.isReady()) {
-                    throw new Error(`the esplora server is not ready: ${gate.why()}`);
-                }
-                return bitcoin_api_factory_1.default.$getRawTransactions(txids);
-            },
-            freeBytes: async (place) => { const { bavail, bsize } = await fs.promises.statfs(place); return bavail * bsize; },
-            now: () => new Date(),
-            flagLog,
-            log,
-        }, stop).run(),
+        run: ({ options, flagLog }, stop, log) => new NonstandardRun(options, { ...(0, node_sources_1.nodeSources)(), flagLog, log }, stop).run(),
     });
 }

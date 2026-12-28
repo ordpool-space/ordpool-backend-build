@@ -3,56 +3,76 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.recalculateFeeRates = exports.isRounded = exports.readFeeRateOptions = void 0;
+exports.recalculateFeeRates = exports.compareFeeRates = exports.isRounded = exports.readFeeRateOptions = void 0;
 /**
- * Gives the median and the average fee rate of stored blocks their decimals.
- * A row written as whole numbers says 0 for a block that pays 0.2 sat/vB.
+ * Compares and corrects the median and the average fee rate of stored blocks.
  *
- * MUTATES PRODUCTION DATA, and only when someone starts it: it is a program of
- * its own, not part of the backend service. No restart, no deploy and no
- * version number starts or continues a run.
+ * MUTATES PRODUCTION DATA in MODE=write, and only when someone starts it: it is
+ * a program of its own, not part of the backend service. No restart, no deploy
+ * and no version number starts or continues a run.
  *
  * Run from the build root, with the config of the backend in
- * MEMPOOL_CONFIG_FILE, and keep the output: it names both old values of every
- * row it changes, which is the way back.
+ * MEMPOOL_CONFIG_FILE, and keep the output: it names the old value of every
+ * rate it changes, which is the way back.
  *
- *   MODE=dry-run START=970000 END=981000 PAUSE_MS=50 PAUSE_FROM=03:20 PAUSE_TO=04:30 \
+ *   MODE=compare START=0 END=981000 PAUSE_MS=0 PAUSE_FROM=03:20 PAUSE_TO=04:30 \
+ *     node tasks/_ordpool/recalculate-fee-rates.js
+ *   MODE=dry-run RATES=average START=0 END=981000 PAUSE_MS=0 PAUSE_FROM=03:20 PAUSE_TO=04:30 \
  *     node tasks/_ordpool/recalculate-fee-rates.js
  *
- *   MODE          dry-run computes and reports, write also stores
+ *   MODE          compare holds every stored average against the node and writes
+ *                 nothing, dry-run computes and reports, write also stores
+ *   RATES         for dry-run and write. average: the average of every block of
+ *                 the range, no other column is written. median-and-average:
+ *                 both rates of the blocks whose average is a whole number
  *   START, END    a range of heights, both ends included, worked from the top
  *   PAUSE_MS      pause after every block
  *   PAUSE_FROM, PAUSE_TO
  *                 a time of day, Berlin time, in which no block is started; it
  *                 may go past midnight
  *
- * All block data comes from the database, no block is read from a node. The median comes from
- * the stored summary of the block and is the one the backend gives a new block,
- * the average comes from the fees and the weight in the row itself. Only
- * median_fee and avg_fee_rate are written.
+ * The average is what Bitcoin Core calls `avgfeerate`, with its decimals: the
+ * fees over the weight of all transactions but the coinbase. That weight is in
+ * no column of the database, so each block is one `getblockstats` call to
+ * bitcoind, limited to the three numbers needed here. A block whose fees differ
+ * between the node and the row stays as it is, is named and counted.
  *
- * A stored median is replaced only by the value it was rounded from, at most
- * 0.5 sat/vB away. A larger distance has another cause (the median of a block
- * indexed from the node's own statistics leaves unused space out), and the
- * stored value stays. The average has one definition and is always computed.
+ * compare counts three kinds: `exact` is the computed average, `inRange` another
+ * value whose whole part is the `avgfeerate` of the node, `outOfRange` is
+ * anything else, and those blocks are named.
  *
- * Both columns are written in one statement, so a row whose average has decimals
- * is done and the same command continues a run that was stopped. SIGTERM and
- * SIGINT stop it after the current block, any error ends it.
+ * The median comes from the stored summary of the block and is the one the
+ * backend gives a new block. A stored median is replaced only by the value it
+ * was rounded from, at most 0.5 sat/vB away. A larger distance has another cause
+ * (the median of a block indexed from the node's own statistics leaves unused
+ * space out), and the stored value stays.
+ *
+ * Stale blocks are left out: the backend computes their statistics itself, and
+ * a node need not have what `getblockstats` reads for them.
+ *
+ * A stopped run is continued by the same command. With RATES=average a corrected
+ * block counts as unchanged; to skip those, set END to the last height named.
+ * SIGTERM and SIGINT stop it after the current block, any error ends it.
  * Exit code: 0 complete, 1 stopped by an error, 2 wrong usage, 3 stopped by a signal.
  */
 const average_fee_rate_1 = require("../../api/_ordpool/average-fee-rate");
 const median_fee_rate_1 = require("../../api/_ordpool/median-fee-rate");
+const bitcoin_client_1 = __importDefault(require("../../api/bitcoin/bitcoin-client"));
 const database_1 = __importDefault(require("../../database"));
 const manual_run_1 = require("./manual-run");
-const USAGE = 'MODE=dry-run|write START=n END=n PAUSE_MS=n PAUSE_FROM=hh:mm PAUSE_TO=hh:mm node tasks/_ordpool/recalculate-fee-rates.js';
-/** Every setting is required and none is defaulted. */
+const USAGE = 'MODE=compare|dry-run|write [RATES=average|median-and-average] START=n END=n PAUSE_MS=n PAUSE_FROM=hh:mm PAUSE_TO=hh:mm node tasks/_ordpool/recalculate-fee-rates.js';
+const STATS = ['avgfeerate', 'total_weight', 'totalfee'];
+/** Every setting is required and none is defaulted; only a comparison has no RATES. */
 function readFeeRateOptions(env) {
-    if (env.MODE !== 'dry-run' && env.MODE !== 'write') {
-        throw new Error(`MODE is neither dry-run nor write: ${env.MODE}`);
+    const { MODE: mode, RATES: rates } = env;
+    if (mode !== 'compare' && mode !== 'dry-run' && mode !== 'write') {
+        throw new Error(`MODE is neither compare nor dry-run nor write: ${mode}`);
+    }
+    if (mode === 'compare' ? rates !== undefined : rates !== 'average' && rates !== 'median-and-average') {
+        throw new Error(mode === 'compare' ? `RATES is for dry-run and write: ${rates}` : `RATES is neither average nor median-and-average: ${rates}`);
     }
     const options = {
-        write: env.MODE === 'write', start: (0, manual_run_1.readWhole)(env, 'START'), end: (0, manual_run_1.readWhole)(env, 'END'), pauseMs: (0, manual_run_1.readWhole)(env, 'PAUSE_MS'),
+        mode, rates: (rates ?? null), start: (0, manual_run_1.readWhole)(env, 'START'), end: (0, manual_run_1.readWhole)(env, 'END'), pauseMs: (0, manual_run_1.readWhole)(env, 'PAUSE_MS'),
         dailyPause: (0, manual_run_1.readDailyPause)(env),
     };
     if (options.start > options.end) {
@@ -66,13 +86,14 @@ function isRounded(stored, exact) {
     return Number.isInteger(stored) && Math.abs(exact - stored) <= 0.5;
 }
 exports.isRounded = isRounded;
-async function recalculateFeeRates(options, sources, stop) {
-    const counts = { restored: 0, unchanged: 0, medianKept: 0, withoutSummary: 0, changedMeanwhile: 0 };
-    const [open] = await database_1.default.query('SELECT height, hash FROM blocks WHERE height BETWEEN ? AND ? AND avg_fee_rate = FLOOR(avg_fee_rate) ORDER BY height DESC, hash', [options.start, options.end]);
+/** Works through the blocks of the range from the top; `work` counts what it did with one. */
+async function eachBlock(options, sources, stop, counts, work) {
+    const [open] = await database_1.default.query(`SELECT height, hash FROM blocks WHERE height BETWEEN ? AND ? AND stale = 0
+      ${options.rates === 'median-and-average' ? 'AND avg_fee_rate = FLOOR(avg_fee_rate)' : ''} ORDER BY height DESC, hash`, [options.start, options.end]);
     const blocks = open;
-    sources.log(`${options.write ? 'write' : 'dry-run'}, heights ${options.start} to ${options.end}, ${blocks.length} blocks to do`);
+    sources.log(`${options.mode}${options.rates ? ` ${options.rates}` : ''}, heights ${options.start} to ${options.end}, ${blocks.length} blocks to do`);
     let done = 0;
-    const progress = () => `${done} of ${blocks.length} blocks, ${JSON.stringify(counts)}`;
+    const progress = () => `${done} of ${blocks.length} blocks${done ? `, down to height ${blocks[done - 1].height}` : ''}, ${JSON.stringify(counts)}`;
     for (const { height, hash } of blocks) {
         for (let announced = false; !stop.aborted && (0, manual_run_1.isPaused)(options.dailyPause, sources.now()); announced = true) {
             if (!announced) {
@@ -84,7 +105,7 @@ async function recalculateFeeRates(options, sources, stop) {
             sources.log(`stopped, ${progress()}`);
             return { result: 'stopped', counts };
         }
-        counts[await recalculateBlock(height, hash)]++;
+        await work(height, hash);
         if (++done % 1000 === 0) {
             sources.log(progress());
         }
@@ -92,8 +113,70 @@ async function recalculateFeeRates(options, sources, stop) {
     }
     sources.log(`complete, ${progress()}`);
     return { result: 'complete', counts };
-    async function recalculateBlock(height, hash) {
-        const [rows] = await database_1.default.query(`SELECT blocks.fees, blocks.weight, blocks.tx_count, blocks.median_fee, blocks.avg_fee_rate, blocks_summaries.transactions
+}
+/** The exact average of a block, or null where the node counts other fees than the row holds. */
+async function readAverage(height, hash, fees, sources) {
+    const stats = await sources.readStats(hash);
+    if (stats.totalfee !== fees) {
+        sources.log(`block ${height} ${hash}: fees ${fees} in the row, ${stats.totalfee} at the node, left as it is`);
+        return null;
+    }
+    return { average: (0, average_fee_rate_1.averageFeeRate)(stats.totalfee, stats.total_weight), whole: stats.avgfeerate };
+}
+/** A stored average beside the exact one, or why there is nothing to hold it against. */
+async function readStoredAverage(height, hash, sources) {
+    const [rows] = await database_1.default.query('SELECT fees, avg_fee_rate FROM blocks WHERE hash = ?', [hash]);
+    const row = rows[0];
+    if (!row) {
+        return 'changedMeanwhile';
+    }
+    const node = await readAverage(height, hash, row.fees, sources);
+    return node ? { fees: row.fees, stored: row.avg_fee_rate, ...node } : 'feesDiffer';
+}
+/** Holds every stored average of the range against the node. Writes nothing. */
+function compareFeeRates(options, sources, stop) {
+    const counts = { exact: 0, inRange: 0, outOfRange: 0, feesDiffer: 0, changedMeanwhile: 0 };
+    return eachBlock(options, sources, stop, counts, async (height, hash) => { counts[await compareBlock(height, hash)]++; });
+    async function compareBlock(height, hash) {
+        const block = await readStoredAverage(height, hash, sources);
+        if (typeof block === 'string') {
+            return block;
+        }
+        const { stored, average, whole } = block;
+        // The whole part decides first: an average the node does not confirm is never exact.
+        if (Math.floor(stored) === whole) {
+            return stored === average ? 'exact' : 'inRange';
+        }
+        sources.log(`block ${height} ${hash}: average ${stored} is out of range, avgfeerate ${whole}, computed ${average}`);
+        return 'outOfRange';
+    }
+}
+exports.compareFeeRates = compareFeeRates;
+/** Corrects the rates RATES names; a dry run only reports them. */
+function recalculateFeeRates(options, sources, stop) {
+    const counts = { restored: 0, unchanged: 0, medianKept: 0, withoutSummary: 0, changedMeanwhile: 0, feesDiffer: 0 };
+    const recalculate = options.rates === 'average' ? recalculateAverage : recalculateBoth;
+    return eachBlock(options, sources, stop, counts, async (height, hash) => { counts[await recalculate(height, hash)]++; });
+    async function recalculateAverage(height, hash) {
+        const block = await readStoredAverage(height, hash, sources);
+        if (typeof block === 'string') {
+            return block;
+        }
+        const { fees, stored, average } = block;
+        if (average === stored) {
+            return 'unchanged';
+        }
+        if (options.mode === 'write') {
+            const [result] = await database_1.default.query('UPDATE blocks SET avg_fee_rate = ? WHERE hash = ? AND fees = ? AND avg_fee_rate = ?', [average, hash, fees, stored]);
+            if (result.affectedRows !== 1) {
+                return 'changedMeanwhile';
+            }
+        }
+        sources.log(`block ${height} ${hash}: average ${stored} -> ${average}`);
+        return 'restored';
+    }
+    async function recalculateBoth(height, hash) {
+        const [rows] = await database_1.default.query(`SELECT blocks.fees, blocks.tx_count, blocks.median_fee, blocks.avg_fee_rate, blocks_summaries.transactions
         FROM blocks LEFT JOIN blocks_summaries ON blocks_summaries.id = blocks.hash WHERE blocks.hash = ?`, [hash]);
         const row = rows[0];
         if (!row) {
@@ -104,9 +187,13 @@ async function recalculateFeeRates(options, sources, stop) {
             sources.log(`block ${height} ${hash}: ${summary.length} of ${row.tx_count} transactions in the summary, left as it is`);
             return 'withoutSummary';
         }
+        const node = await readAverage(height, hash, row.fees, sources);
+        if (!node) {
+            return 'feesDiffer';
+        }
         const medianFee = (0, median_fee_rate_1.medianFeeRate)(summary);
         const median = isRounded(row.median_fee, medianFee) ? medianFee : row.median_fee;
-        const average = (0, average_fee_rate_1.averageFeeRate)(row.fees, row.weight);
+        const average = node.average;
         const kept = median !== medianFee;
         if (kept) {
             counts.medianKept++;
@@ -114,7 +201,7 @@ async function recalculateFeeRates(options, sources, stop) {
         if (median === row.median_fee && average === row.avg_fee_rate) {
             return 'unchanged';
         }
-        if (options.write) {
+        if (options.mode === 'write') {
             const [result] = await database_1.default.query('UPDATE blocks SET median_fee = ?, avg_fee_rate = ? WHERE hash = ? AND median_fee = ? AND avg_fee_rate = ?', [median, average, hash, row.median_fee, row.avg_fee_rate]);
             if (result.affectedRows !== 1) {
                 return 'changedMeanwhile';
@@ -130,7 +217,8 @@ if (require.main === module) {
         name: 'fee rates',
         usage: USAGE,
         prepare: () => readFeeRateOptions(process.env),
-        run: async (options, stop, log) => (await recalculateFeeRates(options, {
+        run: async (options, stop, log) => (await (options.mode === 'compare' ? compareFeeRates : recalculateFeeRates)(options, {
+            readStats: (hash) => bitcoin_client_1.default.getBlockStats(hash, STATS),
             now: () => new Date(), pause: (ms) => new Promise((resolve) => setTimeout(resolve, ms)), log,
         }, stop)).result,
     });
