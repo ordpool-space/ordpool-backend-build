@@ -48,6 +48,7 @@ const TransactionRepository_1 = __importDefault(require("../../repositories/Tran
 const rbf_cache_1 = __importDefault(require("../rbf-cache"));
 const cpfp_1 = require("../cpfp");
 const api_1 = require("../../utils/api");
+const ordpool_parser_1 = require("ordpool-parser"); // HACK -- Ordpool
 const pools_updater_1 = __importDefault(require("../../tasks/pools-updater"));
 const chain_tips_1 = __importDefault(require("../chain-tips"));
 const esplora_proxy_limits_1 = require("../_ordpool/esplora-proxy-limits"); // HACK -- Ordpool
@@ -1307,13 +1308,16 @@ class BitcoinRoutes {
                     try {
                         const rawPrevout = await bitcoin_client_1.default.getTxOut(outpoint.txid, outpoint.vout, false);
                         if (rawPrevout) {
+                            /* HACK -- Ordpool: the output as every other route gives it
                             prevout = {
-                                value: Math.round(rawPrevout.value * 100000000),
-                                scriptpubkey: rawPrevout.scriptPubKey.hex,
-                                scriptpubkey_asm: rawPrevout.scriptPubKey.asm ? transaction_utils_1.default.convertScriptSigAsm(rawPrevout.scriptPubKey.hex) : '',
-                                scriptpubkey_type: transaction_utils_1.default.translateScriptPubKeyType(rawPrevout.scriptPubKey.type),
-                                scriptpubkey_address: rawPrevout.scriptPubKey && rawPrevout.scriptPubKey.address ? rawPrevout.scriptPubKey.address : '',
+                              value: Math.round(rawPrevout.value * 100000000),
+                              scriptpubkey: rawPrevout.scriptPubKey.hex,
+                              scriptpubkey_asm: rawPrevout.scriptPubKey.asm ? transactionUtils.convertScriptSigAsm(rawPrevout.scriptPubKey.hex) : '',
+                              scriptpubkey_type: transactionUtils.translateScriptPubKeyType(rawPrevout.scriptPubKey.type),
+                              scriptpubkey_address: rawPrevout.scriptPubKey && rawPrevout.scriptPubKey.address ? rawPrevout.scriptPubKey.address : '',
                             };
+                            */
+                            prevout = (0, ordpool_parser_1.convertCoreOutput)(rawPrevout);
                             unconfirmed = false;
                         }
                     }

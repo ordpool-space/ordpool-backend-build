@@ -3,14 +3,18 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+const ordpool_parser_1 = require("ordpool-parser"); // HACK -- Ordpool
 const blocks_1 = __importDefault(require("../blocks"));
 const mempool_1 = __importDefault(require("../mempool"));
-const transaction_utils_1 = __importDefault(require("../transaction-utils"));
 const common_1 = require("../common");
 const indexer_1 = __importDefault(require("../../indexer"));
+/** HACK -- Ordpool: how many block heights are kept, a bound for a backend that runs for months. */
+const MAX_KNOWN_HEIGHTS = 10_000;
 class BitcoinApi {
     rawMempoolCache = null;
     bitcoindClient;
+    // HACK -- Ordpool: the height of a block never changes, so Core is asked once for it.
+    blockHeights = new Map();
     constructor(bitcoinClient) {
         this.bitcoindClient = bitcoinClient;
     }
@@ -289,40 +293,56 @@ class BitcoinApi {
     }
     /** @asyncUnsafe */
     async $convertTransaction(transaction, addPrevout, lazyPrevouts = false, allowMissingPrevouts = false) {
-        let esploraTransaction = {
-            txid: transaction.txid,
-            version: transaction.version,
-            locktime: transaction.locktime,
-            size: transaction.size,
-            weight: transaction.weight,
-            fee: 0,
-            vin: [],
-            vout: [],
-            status: { confirmed: false },
+        /* HACK -- Ordpool: ordpool-parser converts, so a transaction reads the same whichever node gave it: the type
+           name of a script is the one rbitcoin gives, and an input of a coinbase names no output. The height belongs to
+           the block Core names, the backend's own height can be behind Core's or ahead of it.
+        let esploraTransaction: IEsploraApi.Transaction = {
+          txid: transaction.txid,
+          version: transaction.version,
+          locktime: transaction.locktime,
+          size: transaction.size,
+          weight: transaction.weight,
+          fee: 0,
+          vin: [],
+          vout: [],
+          status: { confirmed: false },
         };
+    
         esploraTransaction.vout = transaction.vout.map((vout) => this.convertVout(vout));
+    
         esploraTransaction.vin = transaction.vin.map((vin) => {
-            return {
-                is_coinbase: !!vin.coinbase,
-                prevout: vin.prevout ? this.convertVout(vin.prevout) : null,
-                scriptsig: vin.scriptSig && vin.scriptSig.hex || vin.coinbase || '',
-                scriptsig_asm: vin.scriptSig ? transaction_utils_1.default.convertScriptSigAsm(vin.scriptSig.hex) : (vin.coinbase ? transaction_utils_1.default.convertScriptSigAsm(vin.coinbase) : ''),
-                sequence: vin.sequence,
-                txid: vin.txid || '',
-                vout: vin.vout || 0,
-                witness: vin.txinwitness || [],
-                inner_redeemscript_asm: '',
-                inner_witnessscript_asm: '',
-            };
+          return {
+            is_coinbase: !!vin.coinbase,
+            prevout: vin.prevout ? this.convertVout(vin.prevout) : null,
+            scriptsig: vin.scriptSig && vin.scriptSig.hex || vin.coinbase || '',
+            scriptsig_asm: vin.scriptSig ? transactionUtils.convertScriptSigAsm(vin.scriptSig.hex) : (vin.coinbase ? transactionUtils.convertScriptSigAsm(vin.coinbase) : ''),
+            sequence: vin.sequence,
+            txid: vin.txid || '',
+            vout: vin.vout || 0,
+            witness: vin.txinwitness || [],
+            inner_redeemscript_asm: '',
+            inner_witnessscript_asm: '',
+          };
         });
+    
         if (transaction.confirmations) {
-            esploraTransaction.status = {
-                confirmed: true,
-                block_height: blocks_1.default.getCurrentBlockHeight() - transaction.confirmations + 1,
-                block_hash: transaction.blockhash,
-                block_time: transaction.blocktime,
-            };
+          esploraTransaction.status = {
+            confirmed: true,
+            block_height: blocks.getCurrentBlockHeight() - transaction.confirmations + 1,
+            block_hash: transaction.blockhash,
+            block_time: transaction.blocktime,
+          };
         }
+        */
+        const converted = (0, ordpool_parser_1.convertCoreTransaction)(transaction, transaction.confirmations ? {
+            confirmed: true,
+            block_height: await this.$getHeightOf(transaction.blockhash),
+            block_hash: transaction.blockhash,
+            block_time: transaction.blocktime,
+        } : { confirmed: false });
+        // why: the interface calls the inner scripts mandatory, and no esplora server sends them where there are none.
+        // A fee that Core does not tell is 0 until the outputs the transaction spends, or its mempool entry, give it below.
+        let esploraTransaction = { ...converted, fee: converted.fee ?? 0 };
         if (esploraTransaction.vin[0].is_coinbase) {
             return esploraTransaction;
         }
@@ -341,36 +361,39 @@ class BitcoinApi {
         }
         return esploraTransaction;
     }
-    convertVout(vout) {
-        return {
-            value: Math.round(vout.value * 100000000),
-            scriptpubkey: vout.scriptPubKey.hex,
-            scriptpubkey_address: vout.scriptPubKey && vout.scriptPubKey.address ? vout.scriptPubKey.address
-                : vout.scriptPubKey.addresses ? vout.scriptPubKey.addresses[0] : '',
-            scriptpubkey_asm: vout.scriptPubKey.asm ? transaction_utils_1.default.convertScriptSigAsm(vout.scriptPubKey.hex) : '',
-            scriptpubkey_type: this.translateScriptPubKeyType(vout.scriptPubKey.type),
-        };
+    /* HACK -- Ordpool: convertCoreOutput of ordpool-parser
+    private convertVout(vout: Omit<IBitcoinApi.Vout, 'n'>): IEsploraApi.Vout {
+      return {
+        value: Math.round(vout.value * 100000000),
+        scriptpubkey: vout.scriptPubKey.hex,
+        scriptpubkey_address: vout.scriptPubKey && vout.scriptPubKey.address ? vout.scriptPubKey.address
+          : vout.scriptPubKey.addresses ? vout.scriptPubKey.addresses[0] : '',
+        scriptpubkey_asm: vout.scriptPubKey.asm ? transactionUtils.convertScriptSigAsm(vout.scriptPubKey.hex) : '',
+        scriptpubkey_type: this.translateScriptPubKeyType(vout.scriptPubKey.type),
+      };
     }
-    translateScriptPubKeyType(outputType) {
-        const map = {
-            'pubkey': 'p2pk',
-            'pubkeyhash': 'p2pkh',
-            'scripthash': 'p2sh',
-            'witness_v0_keyhash': 'v0_p2wpkh',
-            'witness_v0_scripthash': 'v0_p2wsh',
-            'witness_v1_taproot': 'v1_p2tr',
-            'nonstandard': 'nonstandard',
-            'multisig': 'multisig',
-            'anchor': 'anchor',
-            'nulldata': 'op_return'
-        };
-        if (map[outputType]) {
-            return map[outputType];
-        }
-        else {
-            return 'unknown';
-        }
+  
+    private translateScriptPubKeyType(outputType: string): string {
+      const map = {
+        'pubkey': 'p2pk',
+        'pubkeyhash': 'p2pkh',
+        'scripthash': 'p2sh',
+        'witness_v0_keyhash': 'v0_p2wpkh',
+        'witness_v0_scripthash': 'v0_p2wsh',
+        'witness_v1_taproot': 'v1_p2tr',
+        'nonstandard': 'nonstandard',
+        'multisig': 'multisig',
+        'anchor': 'anchor',
+        'nulldata': 'op_return'
+      };
+  
+      if (map[outputType]) {
+        return map[outputType];
+      } else {
+        return 'unknown';
+      }
     }
+    */
     /** @asyncUnsafe */
     async $appendMempoolFeeData(transaction) {
         if (transaction.fee) {
@@ -392,13 +415,16 @@ class BitcoinApi {
     /** @asyncUnsafe */
     async $addPrevouts(transaction) {
         let addedPrevouts = false;
-        for (const vin of transaction.vin) {
+        for (const [i, vin] of transaction.vin.entries()) { // HACK -- Ordpool: with the index, the input is replaced below
             if (vin.prevout) {
                 continue;
             }
+            /* HACK -- Ordpool: only the output is needed, not the height and the fee of the transaction that created it
             const innerTx = await this.$getRawTransaction(vin.txid, false, false);
             vin.prevout = innerTx.vout[vin.vout];
-            transaction_utils_1.default.addInnerScriptsToVin(vin);
+            transactionUtils.addInnerScriptsToVin(vin);
+            */
+            transaction.vin[i] = (0, ordpool_parser_1.addInnerScripts)({ ...vin, prevout: await this.$getOutput(vin.txid, vin.vout) });
             addedPrevouts = true;
         }
         if (addedPrevouts) {
@@ -414,9 +440,34 @@ class BitcoinApi {
             .then((block) => {
             return this.$convertTransaction(Object.assign(block.tx[0], {
                 confirmations: blocks_1.default.getCurrentBlockHeight() + 1,
+                blockhash: hash,
                 blocktime: block.time
             }), false);
         }));
+    }
+    /**
+     * HACK -- Ordpool: one output of a transaction Bitcoin Core knows, spent or not.
+     * @asyncUnsafe
+     */
+    async $getOutput(txid, index) {
+        const { vout } = await this.bitcoindClient.getRawTransaction(txid, true);
+        return (0, ordpool_parser_1.convertCoreOutput)(vout[index]);
+    }
+    /**
+     * HACK -- Ordpool: the height of a block Bitcoin Core knows.
+     * @asyncUnsafe
+     */
+    async $getHeightOf(blockHash) {
+        const known = this.blockHeights.get(blockHash);
+        if (known !== undefined) {
+            return known;
+        }
+        const { height } = await this.bitcoindClient.getBlockHeader(blockHash, true);
+        if (this.blockHeights.size >= MAX_KNOWN_HEIGHTS) {
+            this.blockHeights.clear();
+        }
+        this.blockHeights.set(blockHash, height);
+        return height;
     }
     $getMempoolEntry(txid) {
         return this.bitcoindClient.getMempoolEntry(txid);
@@ -436,9 +487,13 @@ class BitcoinApi {
                 transaction.vin[i].lazy = true;
                 continue;
             }
+            /* HACK -- Ordpool: only the output is needed, not the height and the fee of the transaction that created it
             const prevout = transaction.vin[i].prevout ?? (await this.$getRawTransaction(transaction.vin[i].txid, false, false)).vout[transaction.vin[i].vout];
             transaction.vin[i].prevout = prevout;
-            transaction_utils_1.default.addInnerScriptsToVin(transaction.vin[i]);
+            transactionUtils.addInnerScriptsToVin(transaction.vin[i]);
+            */
+            const prevout = transaction.vin[i].prevout ?? await this.$getOutput(transaction.vin[i].txid, transaction.vin[i].vout);
+            transaction.vin[i] = (0, ordpool_parser_1.addInnerScripts)({ ...transaction.vin[i], prevout });
             totalIn += prevout.value;
         }
         if (lazyPrevouts && transaction.vin.length > 12) {

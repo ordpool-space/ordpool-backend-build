@@ -8,12 +8,11 @@ const config_1 = __importDefault(require("../config"));
 const logger_1 = __importDefault(require("../logger"));
 const OrdpoolBlocksRepository_1 = __importDefault(require("../repositories/OrdpoolBlocksRepository"));
 const OrdpoolSkippedBlocksRepository_1 = __importDefault(require("../repositories/OrdpoolSkippedBlocksRepository"));
+const bitcoin_api_factory_1 = __importDefault(require("./bitcoin/bitcoin-api-factory"));
 const bitcoin_client_1 = __importDefault(require("./bitcoin/bitcoin-client"));
-const blocks_1 = __importDefault(require("./blocks"));
-// HACK -- Ordpool: Hard timeout for RPC calls.
-// The built-in RPC timeout (60s) only covers "no response at all."
-// It does NOT cover slow responses where bitcoind starts sending data
-// but trickles it in slowly (e.g., when ord is hammering it).
+// HACK -- Ordpool: Hard timeout for reading a block.
+// The timeouts of both clients only cover "no response at all", not a server
+// that starts to answer and then trickles its data in slowly.
 // This wraps any promise with a hard deadline.
 function withTimeout(promise, ms, label) {
     return new Promise((resolve, reject) => {
@@ -25,25 +24,24 @@ function withTimeout(promise, ms, label) {
  * Processes ordpool stats for entries in the `blocks` table
  * that do not have corresponding data in the `ordpool_stats` table.
  *
- * Prefers the bitcoin RPC API over the esplora API
- * This code assumes that MEMPOOL.BACKEND === 'esplora' is set,
- * otherwise the fallback has no effect because the RPC is always used
+ * Reads the block from the esplora server, as the main loop does for every new
+ * block, so all stats come from the same source. Bitcoin Core takes over for a
+ * while after a failure.
  */
 class OrdpoolMissingStats {
     /**
-     * The timestamp until which the Esplora fallback is active.
-     * If null, Bitcoin RPC is used as the default data source.
+     * The timestamp until which blocks are read from Bitcoin Core.
+     * If null, they come from the esplora server.
      */
     fallbackUntil = null;
     /**
-     * The cooldown period (in milliseconds) before switching back to Bitcoin RPC.
+     * The cooldown period (in milliseconds) before switching back to the esplora server.
      */
     static fallbackCooldownMs = 5 * 60 * 1000; // 5 minutes
     /**
-     * Hard timeout for a single block's RPC call (2 minutes).
-     * Covers slow responses that the built-in 60s connection timeout misses.
+     * Hard timeout for reading a single block (2 minutes).
      */
-    static rpcHardTimeoutMs = 2 * 60 * 1000;
+    static readHardTimeoutMs = 2 * 60 * 1000;
     /**
      * Per-block failure counter. Keyed by block height. Cleared on success
      * for that height, AND cleared once we poison-skip the block. Prevents
@@ -100,8 +98,23 @@ class OrdpoolMissingStats {
      */
     isTaskRunning = false;
     /**
+     * All transactions of a block in one answer. An answer that misses some would
+     * be saved as wrong stats that nobody looks at again, so it counts as a failure.
+     */
+    async readFromEsplora({ id, txCount }) {
+        const transactions = await bitcoin_api_factory_1.default.$getTxsForBlock(id);
+        if (transactions.length !== txCount) {
+            throw new Error(`the esplora server gave ${transactions.length} of ${txCount} transactions`);
+        }
+        return transactions;
+    }
+    /** `getblock` with verbosity 2: the stats need none of the outputs a block spends. */
+    async readFromCore(id) {
+        return (0, ordpool_parser_1.convertVerboseBlockToSimplePlus)(await bitcoin_client_1.default.getBlock(id, 2));
+    }
+    /**
      * Processes ordpool statistics for blocks without ordpool stats.
-     * Respects batch size and switches between Bitcoin RPC and Esplora fallback as needed.
+     * Respects batch size and switches between the esplora server and Bitcoin Core as needed.
      *
      * @param batchSize - Number of blocks to process in a single run.
      * @returns {Promise<boolean>} - True if at least one block was processed successfully, false otherwise.
@@ -125,45 +138,23 @@ class OrdpoolMissingStats {
                 const now = Date.now();
                 // Check if fallback period has expired
                 if (this.fallbackUntil !== null && now > this.fallbackUntil) {
-                    logger_1.default.info('Missing Stats: Fallback period expired. Switching back to Bitcoin RPC.', 'Ordpool');
+                    logger_1.default.info('Missing Stats: Fallback period expired. Switching back to the esplora server.', 'Ordpool');
                     this.fallbackUntil = null;
                 }
                 try {
-                    let transactions;
+                    const source = this.fallbackUntil !== null ? 'Bitcoin Core' : 'esplora';
                     const t0 = Date.now();
-                    if (this.fallbackUntil !== null) {
-                        logger_1.default.debug(`Missing Stats: Using Esplora API for block #${block.height}.`, 'Ordpool');
-                        // this will use esplora, if MEMPOOL.BACKEND === 'esplora'
-                        // onlyCoinbase is set to false here, so it will load ALL transactions of the block
-                        transactions = await blocks_1.default['$getTransactionsExtended'](block.id, block.height, block.timestamp, false);
-                        const ordpoolStats = await ordpool_parser_1.DigitalArtifactAnalyserService.analyseTransactions(transactions);
-                        await OrdpoolBlocksRepository_1.default.saveBlockOrdpoolStatsInDatabase({
-                            id: block.id,
-                            height: block.height,
-                            extras: { ordpoolStats },
-                        });
-                    }
-                    else {
-                        // uses the Bitcoin Core RPC's getblock method with verbosity level 2.
-                        // this will give us the block's raw data, including all transactions.
-                        // HACK -- Ordpool: wrapped with hard timeout to prevent hanging on slow responses.
-                        // bitcoinCore is untyped JS (require'd) so getBlock() returns any.
-                        // Assign to typed variable first so withTimeout<T> infers the correct T.
-                        const rpcCall = bitcoin_client_1.default.getBlock(block.id, 2);
-                        const verboseBlock = await withTimeout(rpcCall, OrdpoolMissingStats.rpcHardTimeoutMs, `RPC getblock #${block.height}`);
-                        const t1 = Date.now();
-                        transactions = (0, ordpool_parser_1.convertVerboseBlockToSimplePlus)(verboseBlock);
-                        const t2 = Date.now();
-                        const ordpoolStats = await ordpool_parser_1.DigitalArtifactAnalyserService.analyseTransactions(transactions);
-                        const t3 = Date.now();
-                        await OrdpoolBlocksRepository_1.default.saveBlockOrdpoolStatsInDatabase({
-                            id: block.id,
-                            height: block.height,
-                            extras: { ordpoolStats },
-                        });
-                        const t4 = Date.now();
-                        logger_1.default.info(`Missing Stats: Block #${block.height} | ${transactions.length} txs | RPC: ${t1 - t0}ms | convert: ${t2 - t1}ms | analyse: ${t3 - t2}ms | save: ${t4 - t3}ms | total: ${t4 - t0}ms`, 'Ordpool');
-                    }
+                    const transactions = await withTimeout(source === 'esplora' ? this.readFromEsplora(block) : this.readFromCore(block.id), OrdpoolMissingStats.readHardTimeoutMs, `${source} block #${block.height}`);
+                    const t1 = Date.now();
+                    const ordpoolStats = await ordpool_parser_1.DigitalArtifactAnalyserService.analyseTransactions(transactions);
+                    const t2 = Date.now();
+                    await OrdpoolBlocksRepository_1.default.saveBlockOrdpoolStatsInDatabase({
+                        id: block.id,
+                        height: block.height,
+                        extras: { ordpoolStats },
+                    });
+                    const t3 = Date.now();
+                    logger_1.default.info(`Missing Stats: Block #${block.height} | ${transactions.length} txs | ${source}: ${t1 - t0}ms | analyse: ${t2 - t1}ms | save: ${t3 - t2}ms | total: ${t3 - t0}ms`, 'Ordpool');
                     processedCount++;
                     this.lastSuccessAt = Date.now();
                     this.successWindow.push(this.lastSuccessAt);
@@ -185,8 +176,9 @@ class OrdpoolMissingStats {
                     const count = (this.failureCount.get(block.height) ?? 0) + 1;
                     this.failureCount.set(block.height, count);
                     logger_1.default.warn(`Missing Stats: block #${block.height} failed (attempt ${count}/${OrdpoolMissingStats.POISON_THRESHOLD}): ${errMsg}`, 'Ordpool');
-                    // Trigger Esplora fallback for the next block(s) in case the RPC is unhappy.
+                    // Read the next block(s) from Bitcoin Core in case the esplora server is unhappy.
                     this.fallbackUntil = Date.now() + OrdpoolMissingStats.fallbackCooldownMs;
+                    logger_1.default.warn(`Missing Stats: reading blocks from Bitcoin Core instead of the esplora server for the next ${OrdpoolMissingStats.fallbackCooldownMs / 60_000} minutes`, 'Ordpool');
                     if (count >= OrdpoolMissingStats.POISON_THRESHOLD) {
                         logger_1.default.err(`Missing Stats: POISON-SKIPPING block #${block.height} after ${count} consecutive failures. Last error: ${errMsg}`, 'Ordpool');
                         try {
