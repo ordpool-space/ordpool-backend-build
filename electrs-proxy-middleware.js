@@ -26,8 +26,9 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.createElectrsProxyMiddleware = exports.upstreamHeaders = exports.broadcastLogObserver = exports.isTxHexListBody = exports.txHexOf = exports.broadcastEndpointOf = exports.electrsQuery = exports.publicQuery = exports.hasRbitcoinOnlyQuery = exports.PAGING_NEEDS_RBITCOIN = exports.isPublicEsploraRoute = exports.MAX_PROXIED_BODY_BYTES = exports.applyTxCacheHeader = exports.TX_CACHE_CONTROL = exports.applyImmutableBlockCacheHeader = exports.isImmutableEsploraBlockPath = void 0;
+exports.createElectrsProxyMiddleware = exports.upstreamHeaders = exports.broadcastLogObserver = exports.isTxHexListBody = exports.txHexOf = exports.broadcastEndpointOf = exports.electrsQuery = exports.publicQuery = exports.hasRbitcoinOnlyQuery = exports.SUMMARY_MOVED = exports.PAGING_NEEDS_RBITCOIN = exports.isPublicEsploraRoute = exports.MAX_PROXIED_BODY_BYTES = exports.applyTxCacheHeader = exports.TX_CACHE_CONTROL = exports.applyImmutableBlockCacheHeader = exports.isImmutableEsploraBlockPath = void 0;
 const http = __importStar(require("http"));
+const address_summary_parts_1 = require("./api/_ordpool/address-summary-parts");
 const sh_creates_fallback_1 = require("./api/_ordpool/sh-creates-fallback");
 const logger_1 = __importDefault(require("./logger"));
 const ordpool_ots_flag_1 = require("./api/ordpool-ots-flag");
@@ -207,6 +208,8 @@ const QUERY_VALUE_SHAPES = new Map([
 ]);
 /** The 501 body for a paged history request while electrs is the upstream. */
 exports.PAGING_NEEDS_RBITCOIN = 'paging needs the rbitcoin upstream';
+/** The 503 body when reorgs moved the history under a summary read in parts. */
+exports.SUMMARY_MOVED = 'the chain moved while the history was read, retry shortly';
 /** The history summary of an address or a script, with or without its cursor segment (`path` without its query). */
 const SUMMARY_PATH = /\/txs\/summary(\/|$)/;
 /**
@@ -577,10 +580,16 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
             const kind = txBodyKind(req.method, req.path);
             if (kind) {
                 checkThenForward(kind);
+                return;
             }
-            else {
-                guarded(() => forward());
+            // HACK -- Ordpool: rbitcoin reads the full history summary in parts (api/_ordpool/address-summary-parts.ts).
+            const summary = socketPath !== null && req.method === 'GET' ? (0, address_summary_parts_1.fullSummaryRequest)(upstreamPath) : null;
+            if (summary) {
+                req.resume();
+                void answerSummary(summary);
+                return;
             }
+            guarded(() => forward());
         });
         // Node throws synchronously for a message it cannot build. That ends this
         // one exchange with a 502 and nothing else.
@@ -663,6 +672,102 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                 guarded(() => forward(body));
             });
         };
+        /** Answers the request from electrs, after rbitcoin refused it (`shCreatesFallbackUrl`). */
+        const askElectrs = () => {
+            (0, sh_creates_fallback_1.logShCreatesFallback)('proxy', req.url);
+            if (res.writableEnded || res.destroyed) {
+                return;
+            }
+            guarded(() => watch(http.request({
+                ...fallbackUpstream,
+                path: electrsQuery(req.url),
+                method: 'GET',
+                headers: upstreamHeaders(req.headers, `${fallbackHost?.hostname}:${fallbackHost?.port || '80'}`, false),
+            }, (fallbackRes) => {
+                res.writeHead(fallbackRes.statusCode || 502, fallbackRes.headers);
+                fallbackRes.pipe(res);
+            })).on('error', (err) => {
+                if (timedOut || unsendable || res.destroyed) {
+                    return;
+                }
+                logger_1.default.warn(`electrs fallback error for ${req.method} ${req.url}: ${err.message}`);
+                if (!res.headersSent) {
+                    res.status(502).send('electrs proxy error');
+                }
+            }).end());
+        };
+        /** The upstream request failed: closes the readiness gate when no server is on the socket, answers 502 otherwise. */
+        const answerUpstreamError = (err) => {
+            // A timeout has answered 503 already; a client that went away gets nothing.
+            if (timedOut || unsendable || res.destroyed) {
+                return;
+            }
+            // HACK -- Ordpool: no server on rbitcoin's socket (a restart) closes the
+            // readiness gate at once, and the answer is the closed gate's.
+            if (gate?.closeOnSocketGone(err)) {
+                if (!res.headersSent) {
+                    limiter.noteGated();
+                    (0, rbitcoin_readiness_1.sendNotReady)(res);
+                }
+                return;
+            }
+            logger_1.default.warn(`electrs proxy error for ${req.method} ${req.url}: ${err.message}`);
+            if (!res.headersSent) {
+                res.status(502).send('electrs proxy error');
+            }
+        };
+        /** One request to the Esplora server whose answer is read whole. */
+        const readPart = (url) => new Promise((resolve, reject) => {
+            const headers = upstreamHeaders(req.headers, hostHeader, true);
+            // A part is always read whole: the visitor's validators belong to the assembled answer.
+            for (const name of ['if-none-match', 'if-modified-since', 'range', 'if-range', 'transfer-encoding', 'content-length']) {
+                delete headers[name];
+            }
+            const partReq = watch(http.request({ ...upstream, path: url, method: 'GET', headers }, (partRes) => {
+                const chunks = [];
+                partRes.on('data', (c) => chunks.push(c));
+                partRes.on('end', () => resolve({ status: partRes.statusCode || 502, headers: partRes.headers, body: Buffer.concat(chunks) }));
+                partRes.on('error', reject);
+            }));
+            partReq.on('error', reject);
+            partReq.end();
+        });
+        // HACK -- Ordpool: the history summary at its full length. Nothing is sent
+        // before the last part is there: a refusal in any part hands the whole
+        // request to electrs, so an answer never holds rows of two servers.
+        const answerSummary = async ({ path, cursor }) => {
+            try {
+                const result = await (0, address_summary_parts_1.readSummaryInParts)(path, cursor, readPart);
+                if (res.destroyed || res.headersSent) {
+                    return;
+                }
+                if (result.kind === 'moved') {
+                    res.setHeader('Retry-After', String(limits.retryAfterS));
+                    res.status(503).type('text/plain').send(exports.SUMMARY_MOVED);
+                    return;
+                }
+                if (result.kind === 'answer') {
+                    const { status, headers, body } = result.part;
+                    if (fallbackUpstream !== null && (0, sh_creates_fallback_1.isShCreatesCapRefusal)(status, body.toString('utf8'))) {
+                        askElectrs();
+                        return;
+                    }
+                    res.writeHead(status, headers);
+                    res.end(body);
+                    return;
+                }
+                const headers = { ...result.headers, 'content-length': String(result.body.length) };
+                // They describe the first part, not the assembled answer.
+                for (const name of ['transfer-encoding', 'etag', 'last-modified']) {
+                    delete headers[name];
+                }
+                res.writeHead(200, headers);
+                res.end(result.body);
+            }
+            catch (e) {
+                answerUpstreamError(e instanceof Error ? e : new Error(String(e)));
+            }
+        };
         /** `body`: what is sent on when the request body has been read already; otherwise it is streamed. */
         const forward = (body) => {
             const injectOtsCommit = req.method === 'GET' && TX_DETAIL_PATH.test(req.path);
@@ -709,27 +814,7 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
                             res.end(body);
                             return;
                         }
-                        (0, sh_creates_fallback_1.logShCreatesFallback)('proxy', req.url);
-                        if (res.writableEnded || res.destroyed) {
-                            return;
-                        }
-                        guarded(() => watch(http.request({
-                            ...fallbackUpstream,
-                            path: electrsQuery(req.url),
-                            method: 'GET',
-                            headers: upstreamHeaders(req.headers, `${fallbackHost?.hostname}:${fallbackHost?.port || '80'}`, false),
-                        }, (fallbackRes) => {
-                            res.writeHead(fallbackRes.statusCode || 502, fallbackRes.headers);
-                            fallbackRes.pipe(res);
-                        })).on('error', (err) => {
-                            if (timedOut || unsendable || res.destroyed) {
-                                return;
-                            }
-                            logger_1.default.warn(`electrs fallback error for ${req.method} ${req.url}: ${err.message}`);
-                            if (!res.headersSent) {
-                                res.status(502).send('electrs proxy error');
-                            }
-                        }).end());
+                        askElectrs();
                     });
                     return;
                 }
@@ -806,22 +891,8 @@ function createElectrsProxyMiddleware(electrsBaseUrl, onBroadcast = broadcastLog
             }));
             let bodyTooLarge = false;
             proxyReq.on('error', (err) => {
-                // A timeout has answered 503 already; a client that went away gets nothing.
-                if (bodyTooLarge || timedOut || unsendable || res.destroyed) {
-                    return;
-                }
-                // HACK -- Ordpool: no server on rbitcoin's socket (a restart) closes the
-                // readiness gate at once, and the answer is the closed gate's.
-                if (gate?.closeOnSocketGone(err)) {
-                    if (!res.headersSent) {
-                        limiter.noteGated();
-                        (0, rbitcoin_readiness_1.sendNotReady)(res);
-                    }
-                    return;
-                }
-                logger_1.default.warn(`electrs proxy error for ${req.method} ${req.url}: ${err.message}`);
-                if (!res.headersSent) {
-                    res.status(502).send('electrs proxy error');
+                if (!bodyTooLarge) {
+                    answerUpstreamError(err);
                 }
             });
             if (body) {
