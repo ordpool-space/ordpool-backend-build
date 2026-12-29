@@ -129,6 +129,8 @@ class MarkRun extends locked_run_1.LockedRun {
     }
     /** The blocks the run goes through, out of the stored ones of the range. */
     choose(blocks) { return blocks; }
+    /** The only heights of the range the run looks at; null: all of them. */
+    wanted() { return null; }
     /** What else the first line of the log says about the run. */
     details() { return ''; }
     /** What makes the run fail once every block is done; null: nothing. */
@@ -199,18 +201,20 @@ class MarkRun extends locked_run_1.LockedRun {
         return this.sources.flagLog;
     }
     /**
-     * The blocks of the best chain in the range, from below. The backend stores
+     * The blocks of the best chain at the wanted heights of the range, from below. The backend stores
      * every block from the first inscription on, and an older one when a visitor
      * asks for it. A run that only reads goes on without the others and says how
      * many they are; a run that changes something ends.
      */
     async selectBlocks() {
         const { start, end } = this.options;
-        const rows = await this.query('SELECT height, hash FROM blocks WHERE stale = 0 AND height BETWEEN ? AND ? ORDER BY height', [start, end]);
+        const wanted = this.wanted();
+        const isWanted = (height) => wanted === null || wanted.has(height);
+        const rows = (await this.query('SELECT height, hash FROM blocks WHERE stale = 0 AND height BETWEEN ? AND ? ORDER BY height', [start, end])).filter((row) => isWanted(row.height));
         const found = new Set(rows.map((row) => row.height));
         const missing = [];
         for (let height = start; height <= end; height++) {
-            if (!found.has(height)) {
+            if (isWanted(height) && !found.has(height)) {
                 missing.push(height);
             }
         }
